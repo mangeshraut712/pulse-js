@@ -206,6 +206,15 @@ function rowIndex(ctx: RowCtx | null | undefined, fallback: any) {
   return ctx?.getIndex ? ctx.getIndex() : fallback;
 }
 
+/**
+ * Pass the live row index only when the compiled closure kept an `index`
+ * parameter. Closures that ignore index must not subscribe nested List/Show
+ * effects to parent-row moves.
+ */
+function indexFor(fn: Function, ctx: RowCtx | null | undefined, fallback: any) {
+  return fn.length >= 2 ? rowIndex(ctx, fallback) : fallback;
+}
+
 /** True when `el` is not nested inside another List/Show owned by `container`. */
 function ownedByContainer(el: Element, container: Element | DocumentFragment): boolean {
   let p = el.parentElement;
@@ -357,7 +366,6 @@ export function mountPrimitives(
   const cv = ctx ? ctx.v : undefined;
   const ci = ctx ? ctx.i : undefined;
   const cp = ctx ? ctx.p : NO_PARENTS;
-  const readIndex = () => rowIndex(ctx, ci);
   const effect = primitives.createEffect;
 
   // Mount Lists
@@ -387,7 +395,7 @@ export function mountPrimitives(
 
         const getEach = () => {
           try {
-            let result = eachFn(cv, readIndex(), cp);
+            let result = eachFn(cv, indexFor(eachFn, ctx, ci), cp);
             // Unwrap signal accessors: each="{items}" where items is () => T[]
             if (typeof result === 'function') result = result();
             return Array.isArray(result) ? result : [];
@@ -440,10 +448,11 @@ export function mountPrimitives(
           initialNodes,
           children: (item: any, index: number) => {
             const clone = rowTemplate() as DocumentFragment;
-            const node = clone.firstElementChild || clone;
             const rowCtx = makeRowCtx(item, index);
-            (node as any).__pctx = rowCtx;
+            // Mount components first: a row root that is a component placeholder is
+            // replaced in the clone, so the returned node must be chosen afterwards.
             mountFreshComponents(clone, primitives.components, exprs, rowCtx);
+            const node = clone.firstElementChild || clone;
             bindRow((p) => nodeAt(clone, p), (p) => textAt(clone, p), node, item, index, rowCtx);
             if (keyFn && node instanceof Element) {
               try { markKey(node, keyFn(item, index)); } catch {}
@@ -485,7 +494,7 @@ export function mountPrimitives(
 
         const getWhen = () => {
           try {
-            let result = whenFn(cv, readIndex(), cp);
+            let result = whenFn(cv, indexFor(whenFn, ctx, ci), cp);
             if (typeof result === 'function') result = result();
             return result;
           } catch (e) { return false; }
@@ -511,7 +520,7 @@ export function mountPrimitives(
         const fallbackText = (t: Text) => {
           effect(() => {
             let v: any;
-            try { v = fallbackFn!(cv, readIndex(), cp); } catch { v = ''; }
+            try { v = fallbackFn!(cv, indexFor(fallbackFn!, ctx, ci), cp); } catch { v = ''; }
             t.data = v == null ? '' : String(v);
           });
           return t;
