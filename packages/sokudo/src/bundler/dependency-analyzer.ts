@@ -78,19 +78,30 @@ function skipTag(source: string, start: number): number {
   return source.length;
 }
 
+/** True when `<` starts a tag, close tag, comment, or declaration rather than text. */
+function isMarkupStart(source: string, i: number): boolean {
+  const next = source[i + 1];
+  return next === '/' || next === '!' || next === '?' || (!!next && /[A-Za-z]/.test(next));
+}
+
 /** Drop raw-text bodies (`is:raw`, `<script>`, `<style>`) before scanning markup. */
 function stripRawContent(template: string): string {
   const withoutRaw = template.replace(/<([A-Za-z][\w-]*)([^>]*\sis:raw\b[^>]*)>[\s\S]*?<\/\1>/g, '<$1$2></$1>');
   let out = '';
   let i = 0;
   while (i < withoutRaw.length) {
+    if (withoutRaw.startsWith('<!--', i)) {
+      const end = withoutRaw.indexOf('-->', i + 4);
+      i = end === -1 ? withoutRaw.length : end + 3;
+      continue;
+    }
     if (withoutRaw[i] === '{') {
       const scanned = scanTemplateExpression(withoutRaw, i);
       out += withoutRaw.slice(i, scanned.end);
       i = scanned.end;
       continue;
     }
-    if (withoutRaw[i] === '<') {
+    if (withoutRaw[i] === '<' && isMarkupStart(withoutRaw, i)) {
       const rest = withoutRaw.slice(i);
       // Require a tag boundary so `<style-box>` is not treated as raw `<style>`.
       const open = rest.match(/^<(script|style)(?=[\s/>])/i);

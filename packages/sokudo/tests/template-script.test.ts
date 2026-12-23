@@ -251,6 +251,28 @@ describe('compiler: JSON-LD pages still compile and render', () => {
     }
   });
 
+  test('a literal < in text does not leak a later JSON-LD onClick=', async () => {
+    const fx = await buildFixture({
+      'src/pages/index.pulse': `<p>count <10<script type="application/ld+json">{"note":" onClick="}</script></p>`,
+    });
+    try {
+      expect(fx.html()).not.toContain('<script type="module"');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test('a comment that contains <script> does not leak JSON-LD onClick=', async () => {
+    const fx = await buildFixture({
+      'src/pages/index.pulse': `<p>ok</p><!-- <script type="application/ld+json">{"note":" onClick="}</script> -->`,
+    });
+    try {
+      expect(fx.html()).not.toContain('<script type="module"');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
   test('an apostrophe in text does not leak a later JSON-LD onClick=', async () => {
     const fx = await buildFixture({
       'src/pages/index.pulse': `<p>It's fine</p>
