@@ -62,6 +62,51 @@ describe('splitSections: root setup vs template raw text', () => {
     expect(sections.template).not.toContain('color: green');
   });
 
+  test('a self-closing tag with an arrow handler does not hide a later setup script', () => {
+    const source = `<Widget onClick={() => run()} />
+<script>
+  const name = 'hello';
+</script>
+<p>{name}</p>`;
+    const sections = splitSections(source);
+    expect(sections.script).toContain("const name = 'hello'");
+    expect(sections.template).toContain('<Widget onClick={() => run()} />');
+    expect(sections.template).not.toContain('<script>');
+  });
+
+  test('markup-like strings inside `{…}` do not change element depth', () => {
+    const source = `<p>{"<span>"}</p>
+<script>
+  const name = 1;
+</script>
+<style>p { color: red; }</style>`;
+    const sections = splitSections(source);
+    expect(sections.script).toContain('const name = 1');
+    expect(sections.styles).toContain('color: red');
+    expect(sections.template).toContain('<p>{"<span>"}</p>');
+    expect(sections.template).not.toContain('<script>');
+    expect(sections.template).not.toContain('<style>');
+  });
+
+  test('a leading JS comment that mentions a tag does not hide the setup block', () => {
+    const line = `// Render a <main> element
+<script>
+  const name = 1;
+</script>
+<p>{name}</p>`;
+    const block = `/* wraps <section> */
+<style>p { color: green; }</style>
+<p>hi</p>`;
+    const lineSections = splitSections(line);
+    expect(lineSections.script).toContain('const name = 1');
+    expect(lineSections.template).toContain('<p>{name}</p>');
+    expect(lineSections.template).not.toContain('<script>');
+    const blockSections = splitSections(block);
+    expect(blockSections.styles).toContain('color: green');
+    expect(blockSections.template).toContain('<p>hi</p>');
+    expect(blockSections.template).not.toContain('<style>');
+  });
+
   test('a <style> string inside the setup script is not treated as component CSS', () => {
     const source = `<script>
   const snippet = '<style>.not-a-style { color: red }</style>';

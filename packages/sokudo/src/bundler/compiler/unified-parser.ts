@@ -6,7 +6,7 @@
 import * as acorn from 'acorn';
 // @ts-ignore
 import { transform } from 'lightningcss';
-import { HTMLParser } from './html-parser';
+import { HTMLParser, scanTemplateExpression } from './html-parser';
 import {
   type ComponentAST,
   type ScriptAST,
@@ -97,7 +97,8 @@ function readTagName(source: string, i: number): { name: string; next: number } 
 }
 
 /**
- * Find the `>` that ends an opening tag, honoring quoted attribute values.
+ * Find the `>` that ends an opening tag, honoring quoted attribute values and
+ * `{…}` expressions (`=>` inside `onClick={() => run()}` is not a terminator).
  * `from` is the index after the tag name.
  */
 function findOpenTagEnd(source: string, from: number): { end: number; selfClosing: boolean } | null {
@@ -109,6 +110,9 @@ function findOpenTagEnd(source: string, from: number): { end: number; selfClosin
       if (c === quote) quote = '';
     } else if (c === '"' || c === "'") {
       quote = c;
+    } else if (c === '{') {
+      i = scanTemplateExpression(source, i).end;
+      continue;
     } else if (c === '>') {
       const selfClosing = i > from && source[i - 1] === '/';
       return { end: i + 1, selfClosing };
@@ -116,6 +120,34 @@ function findOpenTagEnd(source: string, from: number): { end: number; selfClosin
     i++;
   }
   return null;
+}
+
+/**
+ * Index after leading file-header comments (`//`, `/* *\/`, `<!-- -->`) and the
+ * whitespace around them. Those comments are authoring notes, not markup, so a
+ * tag-shaped word inside them must not change element depth.
+ */
+function skipLeadingHeader(source: string): number {
+  let i = 0;
+  for (;;) {
+    while (i < source.length && /\s/.test(source[i]!)) i++;
+    if (source.startsWith('//', i)) {
+      const nl = source.indexOf('\n', i);
+      i = nl === -1 ? source.length : nl + 1;
+      continue;
+    }
+    if (source.startsWith('/*', i)) {
+      const end = source.indexOf('*/', i + 2);
+      i = end === -1 ? source.length : end + 2;
+      continue;
+    }
+    if (source.startsWith('<!--', i)) {
+      const end = source.indexOf('-->', i + 4);
+      i = end === -1 ? source.length : end + 3;
+      continue;
+    }
+    return i;
+  }
 }
 
 /** Read one attribute from an opening tag. Quoted values are not scanned as names. */
@@ -196,7 +228,9 @@ export function splitSections(source: string): Sections {
   let foundScript = false;
   let foundStyle = false;
   let depth = 0;
-  let i = 0;
+  // Skip header comments before tracking depth: `// Render a <main> element`
+  // is not an opening tag.
+  let i = skipLeadingHeader(source);
 
   while (i < source.length) {
     if (source.startsWith('<!--', i)) {
@@ -204,6 +238,15 @@ export function splitSections(source: string): Sections {
       const next = end === -1 ? source.length : end + 3;
       template += source.slice(i, next);
       i = next;
+      continue;
+    }
+
+    // `{…}` is an expression, not markup. A string such as `"<span>"` must not
+    // change element depth, or a later root <script>/<style> stays in the template.
+    if (source[i] === '{') {
+      const scanned = scanTemplateExpression(source, i);
+      template += source.slice(i, scanned.end);
+      i = scanned.end;
       continue;
     }
 
