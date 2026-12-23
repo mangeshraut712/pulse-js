@@ -227,6 +227,30 @@ describe('compiler: JSON-LD pages still compile and render', () => {
     }
   });
 
+  test('a hyphenated <style-box> tag does not hide a later click handler', async () => {
+    const fx = await buildFixture({
+      'src/pages/index.pulse': `<style-box></style-box>
+<button onClick={() => go()}>Go</button>`,
+    });
+    try {
+      expect(fx.html()).toContain('<script type="module"');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test('an unmatched brace in a quoted attribute does not leak JSON-LD text', async () => {
+    const fx = await buildFixture({
+      'src/pages/index.pulse': `<p title="{">hi</p>
+<script type="application/ld+json">{"note":" onClick="}</script>`,
+    });
+    try {
+      expect(fx.html()).not.toContain('<script type="module"');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
   test('JSON-LD text with onClick= does not make a static page interactive', async () => {
     const fx = await buildFixture({
       'src/pages/index.pulse': `<main>

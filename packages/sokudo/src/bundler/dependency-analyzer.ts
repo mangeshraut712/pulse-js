@@ -62,15 +62,30 @@ function stripRawContent(template: string): string {
   const withoutRaw = template.replace(/<([A-Za-z][\w-]*)([^>]*\sis:raw\b[^>]*)>[\s\S]*?<\/\1>/g, '<$1$2></$1>');
   let out = '';
   let i = 0;
+  let quote = '';
   while (i < withoutRaw.length) {
-    if (withoutRaw[i] === '{') {
+    const c = withoutRaw[i]!;
+    if (quote) {
+      out += c;
+      if (c === quote) quote = '';
+      i++;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      out += c;
+      i++;
+      continue;
+    }
+    if (c === '{') {
       const scanned = scanTemplateExpression(withoutRaw, i);
       out += withoutRaw.slice(i, scanned.end);
       i = scanned.end;
       continue;
     }
     const rest = withoutRaw.slice(i);
-    const open = rest.match(/^<(script|style)\b[^>]*>/i);
+    // `(?![\w-])` so `<style-box>` is not treated as a raw `<style>` tag.
+    const open = rest.match(/^<(script|style)(?=[\s/>])[^>]*>/i);
     if (open) {
       const tag = open[1]!.toLowerCase();
       const close = new RegExp(`</${tag}(?=[\\s/>]|$)`, 'i');
@@ -82,7 +97,7 @@ function stripRawContent(template: string): string {
       i = gt === -1 ? end : gt + 1;
       continue;
     }
-    out += withoutRaw[i];
+    out += c;
     i++;
   }
   return out;
