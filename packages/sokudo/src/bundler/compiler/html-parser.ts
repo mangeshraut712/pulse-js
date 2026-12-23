@@ -258,7 +258,7 @@ function scanTemplateExpressionFallback(input: string, openIndex: number): { cod
  * and `{/"/.test(s)}` stay one node. `openIndex` points at the opening `{`.
  * `end` is the index after the closing `}`.
  */
-function scanTemplateExpression(input: string, openIndex: number): { code: string; end: number } {
+export function scanTemplateExpression(input: string, openIndex: number): { code: string; end: number } {
   return scanTemplateExpressionWithAcorn(input, openIndex)
     ?? scanTemplateExpressionFallback(input, openIndex);
 }

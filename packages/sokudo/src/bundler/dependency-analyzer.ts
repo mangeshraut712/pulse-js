@@ -15,6 +15,8 @@ import type {
 } from './types';
 
 import { PropsAnalyzer } from './compiler/props-analyzer';
+import { splitSections } from './compiler/unified-parser';
+import { scanTemplateExpression } from './compiler/html-parser';
 
 /** Reactive / client-only APIs: calling any of them means the component must hydrate. */
 const REACTIVE_CALLS = new Set([
@@ -55,9 +57,124 @@ export function usesReactiveScript(code: string): boolean {
   return false;
 }
 
-/** Drop the contents of `is:raw` elements (literal code samples) before scanning markup. */
+/** Index after the `>` that ends a tag, honoring quoted attributes and `{…}` values. */
+function skipTag(source: string, start: number): number {
+  let i = start + 1;
+  let quote = '';
+  while (i < source.length) {
+    const c = source[i]!;
+    if (quote) {
+      if (c === quote) quote = '';
+    } else if (c === '"' || c === "'") {
+      quote = c;
+    } else if (c === '{') {
+      i = scanTemplateExpression(source, i).end;
+      continue;
+    } else if (c === '>') {
+      return i + 1;
+    }
+    i++;
+  }
+  return source.length;
+}
+
+/** True when `<` starts a tag, close tag, comment, or declaration rather than text. */
+function isMarkupStart(source: string, i: number): boolean {
+  const next = source[i + 1];
+  return next === '/' || next === '!' || next === '?' || (!!next && /[A-Za-z]/.test(next));
+}
+
+/** Tag name of an opening tag that starts at `start`. */
+function openTagName(source: string, start: number): string {
+  let i = start + 1;
+  const from = i;
+  while (i < source.length && /[A-Za-z0-9:-]/.test(source[i]!)) i++;
+  return source.slice(from, i);
+}
+
+/** True when an opening tag carries `is:raw` as an attribute, not as quoted text. */
+function hasRawAttribute(openTag: string): boolean {
+  let i = 0;
+  let quote = '';
+  while (i < openTag.length) {
+    const c = openTag[i]!;
+    if (quote) {
+      if (c === quote) quote = '';
+      i++;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      i++;
+      continue;
+    }
+    if (c === '{') {
+      i = scanTemplateExpression(openTag, i).end;
+      continue;
+    }
+    if ((c === ' ' || c === '\t' || c === '\n' || c === '\r') && /^is:raw\b/.test(openTag.slice(i + 1))) {
+      return true;
+    }
+    i++;
+  }
+  return false;
+}
+
+/** Index after the first `</tag …>` at or after `from`, matching the HTML parser. */
+function skipUntilCloseTag(source: string, from: number, tag: string): number {
+  const close = `</${tag}`;
+  const at = source.indexOf(close, from);
+  if (at === -1) return source.length;
+  const gt = source.indexOf('>', at + close.length);
+  return gt === -1 ? source.length : gt + 1;
+}
+
+/** Drop raw-text bodies (`is:raw`, `<script>`, `<style>`) before scanning markup. */
 function stripRawContent(template: string): string {
-  return template.replace(/<([A-Za-z][\w-]*)([^>]*\sis:raw\b[^>]*)>[\s\S]*?<\/\1>/g, '<$1$2></$1>');
+  let out = '';
+  let i = 0;
+  while (i < template.length) {
+    if (template.startsWith('<!--', i)) {
+      const end = template.indexOf('-->', i + 4);
+      i = end === -1 ? template.length : end + 3;
+      continue;
+    }
+    if (template[i] === '{') {
+      const scanned = scanTemplateExpression(template, i);
+      out += template.slice(i, scanned.end);
+      i = scanned.end;
+      continue;
+    }
+    if (template[i] === '<' && isMarkupStart(template, i)) {
+      const rest = template.slice(i);
+      // Require a tag boundary so `<style-box>` is not treated as raw `<style>`.
+      const open = rest.match(/^<(script|style)(?=[\s/>])/i);
+      if (open) {
+        const tag = open[1]!.toLowerCase();
+        const tagEnd = skipTag(template, i);
+        const close = new RegExp(`</${tag}(?=[\\s/>]|$)`, 'i');
+        const m = close.exec(template.slice(tagEnd));
+        const gt = m ? template.indexOf('>', tagEnd + m.index) : -1;
+        out += `<${tag}></${tag}>`;
+        i = gt === -1 ? (m ? tagEnd + m.index + m[0].length : template.length) : gt + 1;
+        continue;
+      }
+      const end = skipTag(template, i);
+      const openTag = template.slice(i, end);
+      if (template[i + 1] !== '/' && hasRawAttribute(openTag) && !/\/\s*>$/.test(openTag)) {
+        const tag = openTagName(template, i);
+        out += `<${tag}></${tag}>`;
+        i = tag ? skipUntilCloseTag(template, end, tag) : end;
+        continue;
+      }
+      out += openTag;
+      i = end;
+      continue;
+    }
+    out += template[i];
+    i++;
+  }
+  return out;
 }
 
 export class DependencyAnalyzer {
@@ -162,28 +279,13 @@ export class DependencyAnalyzer {
       children: undefined,
     };
 
-    let logic = '';
-    let template = '';
-    const scriptBlock = content.match(/<script[^>]*>([\s\S]*?)<\/script>/);
-    const withoutScript = scriptBlock ? content.replace(scriptBlock[0], '') : content;
-
-    // Extract styles (outside the script block, so "<style>" inside a script string is ignored)
-    const styleMatch = withoutScript.match(/<style[^>]*>([\s\S]*?)<\/style>/);
-    if (styleMatch && styleMatch[1]) {
-      node.styles = styleMatch[1].trim();
-    }
-    const markup = styleMatch ? withoutScript.replace(styleMatch[0], '') : withoutScript;
-
-    if (scriptBlock) {
-      // <script> SFC: logic is the script body, template is everything else.
-      logic = (scriptBlock[1] || '').trim();
-      template = markup.trim();
-    } else {
-      content = markup;
-      // Bare leading script (logic before the first markup tag)
-      const templateStart = content.search(/^\s*<[a-zA-Z>/]/m);
-      logic = templateStart !== -1 ? content.substring(0, templateStart).trim() : '';
-      template = templateStart !== -1 ? content.substring(templateStart).trim() : '';
+    // Same root-only split as the compiler: nested JSON-LD / markup <style>
+    // must not hide the real setup block or steal component CSS.
+    const sections = splitSections(content);
+    const logic = sections.script.trim();
+    const template = sections.template.trim();
+    if (sections.styles.trim()) {
+      node.styles = sections.styles.trim();
     }
 
     if (logic) {
