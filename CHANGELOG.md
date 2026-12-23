@@ -10,6 +10,10 @@ Historical entries for **v0.6.0–v0.15.0** are reconstructed from the project's
 
 ## [Unreleased]
 
+### Fixed
+
+- **Component scripts are parsed with Acorn.** A string ending in a backslash (`"C:\\"`), a regex or comment containing `}`, a `state.x =` inside a string, or declarations without semicolons no longer hide later `createSignal` / handler / state declarations. Unparsable scripts still fall back to the previous scanner.
+
 ### Changed
 
 - **Renamed the framework to Sokudo for npm.** Package name is `sokudo` (was `pulse`); CLI binary is `sokudo` (was `pulse`); config file is `sokudo.config.ts` (was `pulse.config.ts`); TypeScript import is `import … from 'sokudo'` / `sokudo/runtime` / …. The monorepo package lives in `packages/sokudo`. Scaffold with `bun create sokudo` (`create-sokudo`). The GitHub repository remains `iam-mrkeyboard/pulse-js`. The `.pulse` single-file component extension and DOM tags (`pulse-list`, `pulse-show`, `data-p-*`) are unchanged so existing markup and hydration markers stay valid. Legacy `pulse/runtime` and `pulse-framework/runtime` import specifiers still resolve in the Bun plugin / rewrite for one release.
