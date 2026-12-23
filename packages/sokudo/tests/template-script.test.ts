@@ -262,6 +262,18 @@ describe('compiler: JSON-LD pages still compile and render', () => {
     }
   });
 
+  test('an is:raw body with <!-- does not hide a later click handler', async () => {
+    const fx = await buildFixture({
+      'src/pages/index.pulse': `<div title=">" is:raw><!-- note</div>
+<button onClick={() => go()}>Go</button>`,
+    });
+    try {
+      expect(fx.html()).toContain('<script type="module"');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
   test('a comment that contains <script> does not leak JSON-LD onClick=', async () => {
     const fx = await buildFixture({
       'src/pages/index.pulse': `<p>ok</p><!-- <script type="application/ld+json">{"note":" onClick="}</script> -->`,

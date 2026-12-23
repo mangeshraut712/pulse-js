@@ -84,43 +84,94 @@ function isMarkupStart(source: string, i: number): boolean {
   return next === '/' || next === '!' || next === '?' || (!!next && /[A-Za-z]/.test(next));
 }
 
-/** Drop raw-text bodies (`is:raw`, `<script>`, `<style>`) before scanning markup. */
-function stripRawContent(template: string): string {
-  const withoutRaw = template.replace(/<([A-Za-z][\w-]*)([^>]*\sis:raw\b[^>]*)>[\s\S]*?<\/\1>/g, '<$1$2></$1>');
-  let out = '';
+/** Tag name of an opening tag that starts at `start`. */
+function openTagName(source: string, start: number): string {
+  let i = start + 1;
+  const from = i;
+  while (i < source.length && /[A-Za-z0-9:-]/.test(source[i]!)) i++;
+  return source.slice(from, i);
+}
+
+/** True when an opening tag carries `is:raw` as an attribute, not as quoted text. */
+function hasRawAttribute(openTag: string): boolean {
   let i = 0;
-  while (i < withoutRaw.length) {
-    if (withoutRaw.startsWith('<!--', i)) {
-      const end = withoutRaw.indexOf('-->', i + 4);
-      i = end === -1 ? withoutRaw.length : end + 3;
+  let quote = '';
+  while (i < openTag.length) {
+    const c = openTag[i]!;
+    if (quote) {
+      if (c === quote) quote = '';
+      i++;
       continue;
     }
-    if (withoutRaw[i] === '{') {
-      const scanned = scanTemplateExpression(withoutRaw, i);
-      out += withoutRaw.slice(i, scanned.end);
+    if (c === '"' || c === "'") {
+      quote = c;
+      i++;
+      continue;
+    }
+    if (c === '{') {
+      i = scanTemplateExpression(openTag, i).end;
+      continue;
+    }
+    if ((c === ' ' || c === '\t' || c === '\n' || c === '\r') && /^is:raw\b/.test(openTag.slice(i + 1))) {
+      return true;
+    }
+    i++;
+  }
+  return false;
+}
+
+/** Index after the first `</tag …>` at or after `from`, matching the HTML parser. */
+function skipUntilCloseTag(source: string, from: number, tag: string): number {
+  const close = `</${tag}`;
+  const at = source.indexOf(close, from);
+  if (at === -1) return source.length;
+  const gt = source.indexOf('>', at + close.length);
+  return gt === -1 ? source.length : gt + 1;
+}
+
+/** Drop raw-text bodies (`is:raw`, `<script>`, `<style>`) before scanning markup. */
+function stripRawContent(template: string): string {
+  let out = '';
+  let i = 0;
+  while (i < template.length) {
+    if (template.startsWith('<!--', i)) {
+      const end = template.indexOf('-->', i + 4);
+      i = end === -1 ? template.length : end + 3;
+      continue;
+    }
+    if (template[i] === '{') {
+      const scanned = scanTemplateExpression(template, i);
+      out += template.slice(i, scanned.end);
       i = scanned.end;
       continue;
     }
-    if (withoutRaw[i] === '<' && isMarkupStart(withoutRaw, i)) {
-      const rest = withoutRaw.slice(i);
+    if (template[i] === '<' && isMarkupStart(template, i)) {
+      const rest = template.slice(i);
       // Require a tag boundary so `<style-box>` is not treated as raw `<style>`.
       const open = rest.match(/^<(script|style)(?=[\s/>])/i);
       if (open) {
         const tag = open[1]!.toLowerCase();
-        const tagEnd = skipTag(withoutRaw, i);
+        const tagEnd = skipTag(template, i);
         const close = new RegExp(`</${tag}(?=[\\s/>]|$)`, 'i');
-        const m = close.exec(withoutRaw.slice(tagEnd));
-        const gt = m ? withoutRaw.indexOf('>', tagEnd + m.index) : -1;
+        const m = close.exec(template.slice(tagEnd));
+        const gt = m ? template.indexOf('>', tagEnd + m.index) : -1;
         out += `<${tag}></${tag}>`;
-        i = gt === -1 ? (m ? tagEnd + m.index + m[0].length : withoutRaw.length) : gt + 1;
+        i = gt === -1 ? (m ? tagEnd + m.index + m[0].length : template.length) : gt + 1;
         continue;
       }
-      const end = skipTag(withoutRaw, i);
-      out += withoutRaw.slice(i, end);
+      const end = skipTag(template, i);
+      const openTag = template.slice(i, end);
+      if (template[i + 1] !== '/' && hasRawAttribute(openTag) && !/\/\s*>$/.test(openTag)) {
+        const tag = openTagName(template, i);
+        out += `<${tag}></${tag}>`;
+        i = tag ? skipUntilCloseTag(template, end, tag) : end;
+        continue;
+      }
+      out += openTag;
       i = end;
       continue;
     }
-    out += withoutRaw[i];
+    out += template[i];
     i++;
   }
   return out;
