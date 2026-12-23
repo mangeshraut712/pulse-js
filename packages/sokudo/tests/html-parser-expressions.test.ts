@@ -40,12 +40,20 @@ describe('HTMLParser expression scanning', () => {
     const root = parse(`<p>{n // }</p><span>x</span>`);
     expect(root.children[0].children).toEqual([{ type: 'expression', content: 'n //' }]);
     expect(root.children[1].tag).toBe('span');
+
+    const withNewline = parse(`<p>{n // }</p>\n<span>x</span>`);
+    expect(withNewline.children[0].children).toEqual([{ type: 'expression', content: 'n //' }]);
+    expect(withNewline.children.some((n: any) => n.tag === 'span')).toBe(true);
   });
 
   test('a line comment inside a template interpolation does not swallow markup', () => {
     const root = parse('<p>{`x ${n // }`}</p><span>x</span>');
     expect(root.children[0].children).toEqual([{ type: 'expression', content: '`x ${n // }`' }]);
     expect(root.children[1].tag).toBe('span');
+
+    const withNewline = parse('<p>{`x ${n // }`}</p>\n<span>x</span>');
+    expect(withNewline.children[0].children).toEqual([{ type: 'expression', content: '`x ${n // }`' }]);
+    expect(withNewline.children.some((n: any) => n.tag === 'span')).toBe(true);
   });
 
   test('line comments end at carriage return, U+2028, and U+2029', () => {

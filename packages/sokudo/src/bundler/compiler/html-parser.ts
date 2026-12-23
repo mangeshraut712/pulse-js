@@ -70,10 +70,16 @@ function isLineTerminator(ch: string | undefined): boolean {
   return ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029';
 }
 
+function skipLineCommentToTerminator(input: string, start: number): number {
+  let i = start + 2;
+  while (i < input.length && !isLineTerminator(input[i])) i++;
+  return i;
+}
+
 /**
  * Skip a `//` comment. JavaScript line comments end at `\n`, `\r`, U+2028, or
- * U+2029. If the comment runs to the template `}` with no line terminator, that
- * brace still closes the expression.
+ * U+2029. A `}` in the comment is the template closer when no later closer
+ * remains, even if a line terminator appears after that brace.
  */
 function skipLineComment(input: string, start: number): number {
   let i = start + 2;
@@ -82,8 +88,8 @@ function skipLineComment(input: string, start: number): number {
     if (brace === -1 && input[i] === '}') brace = i;
     i++;
   }
-  if (i < input.length && isLineTerminator(input[i])) return i;
-  return brace === -1 ? i : brace;
+  if (brace !== -1 && scanTemplateFallback(input, brace + 1, false) === null) return brace;
+  return i;
 }
 
 const REGEX_PREFIX_KEYWORDS = new Set([
@@ -164,9 +170,11 @@ function scanTemplateExpressionWithAcorn(
 /**
  * Hand-rolled scan used when Acorn cannot finish: unparsable snippets, and
  * `//` comments that would otherwise consume the template `}`.
+ * Returns the index after the closer, or null when none is found.
+ * `honorCommentBrace` lets a `}` inside a line comment close the expression.
  */
-function scanTemplateExpressionFallback(input: string, openIndex: number): { code: string; end: number } {
-  let i = openIndex + 1;
+function scanTemplateFallback(input: string, start: number, honorCommentBrace: boolean): number | null {
+  let i = start;
   let depth = 1;
   /** After a value, `/` is division. Comments do not change this. */
   let afterValue = false;
@@ -186,7 +194,7 @@ function scanTemplateExpressionFallback(input: string, openIndex: number): { cod
       continue;
     }
     if (c === '/' && input[i + 1] === '/') {
-      i = skipLineComment(input, i);
+      i = honorCommentBrace ? skipLineComment(input, i) : skipLineCommentToTerminator(input, i);
       continue;
     }
     if (c === '/' && input[i + 1] === '*') {
@@ -205,9 +213,7 @@ function scanTemplateExpressionFallback(input: string, openIndex: number): { cod
       afterDot = false;
     } else if (c === '}') {
       depth--;
-      if (depth === 0) {
-        return { code: input.slice(openIndex + 1, i).trim(), end: i + 1 };
-      }
+      if (depth === 0) return i + 1;
       afterValue = true;
       afterDot = false;
     } else if (/[A-Za-z_$]/.test(c)) {
@@ -242,7 +248,15 @@ function scanTemplateExpressionFallback(input: string, openIndex: number): { cod
     }
     i++;
   }
-  return { code: input.slice(openIndex + 1).trim(), end: input.length };
+  return null;
+}
+
+function scanTemplateExpressionFallback(input: string, openIndex: number): { code: string; end: number } {
+  const end = scanTemplateFallback(input, openIndex + 1, true);
+  if (end === null) {
+    return { code: input.slice(openIndex + 1).trim(), end: input.length };
+  }
+  return { code: input.slice(openIndex + 1, end - 1).trim(), end };
 }
 
 /**
