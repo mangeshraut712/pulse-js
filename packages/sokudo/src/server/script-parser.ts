@@ -41,9 +41,72 @@ export interface ScriptParseResult {
 }
 
 /**
- * ScriptParser - Uses balanced bracket matching instead of regex
- * to correctly parse JavaScript structures like nested arrays and objects.
+ * ScriptParser - extracts signals, state, declarations, functions, and imports
+ * from a component `<script>`. Valid JS is read from the Acorn AST so strings,
+ * regex literals, comments, and ASI cannot hide later declarations. The
+ * historical scanner remains as a fallback when Acorn cannot parse the script.
  */
+
+const ACORN_OPTS: acorn.Options = {
+  ecmaVersion: 'latest',
+  sourceType: 'module',
+  allowAwaitOutsideFunction: true,
+};
+
+function walkAst(node: any, visit: (n: any) => void): void {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (const child of node) walkAst(child, visit);
+    return;
+  }
+  if (typeof node.type === 'string') visit(node);
+  for (const key of Object.keys(node)) {
+    if (key === 'start' || key === 'end' || key === 'loc' || key === 'range') continue;
+    walkAst(node[key], visit);
+  }
+}
+
+function calleeName(node: any): string | null {
+  if (!node) return null;
+  if (node.type === 'Identifier') return node.name;
+  return null;
+}
+
+function isFunctionInit(node: any): boolean {
+  return !!node && (node.type === 'ArrowFunctionExpression' || node.type === 'FunctionExpression');
+}
+
+function isComputedInit(node: any): boolean {
+  if (!node || node.type !== 'CallExpression') return false;
+  const name = calleeName(node.callee);
+  return name === 'createMemo' || name === 'createDerived' || name === 'createEffect';
+}
+
+function isCreateSignalInit(node: any): boolean {
+  return !!node && node.type === 'CallExpression' && calleeName(node.callee) === 'createSignal';
+}
+
+function propertyName(prop: any): string | null {
+  if (!prop || prop.type !== 'Property' || prop.computed || prop.method) return null;
+  if (prop.key?.type === 'Identifier') return prop.key.name;
+  if (prop.key?.type === 'Literal' && typeof prop.key.value === 'string') return prop.key.value;
+  return null;
+}
+
+function patternNames(id: any): string[] {
+  if (!id) return [];
+  if (id.type === 'Identifier') return [id.name];
+  if (id.type === 'RestElement') return patternNames(id.argument);
+  if (id.type === 'AssignmentPattern') return patternNames(id.left);
+  if (id.type === 'ArrayPattern') return id.elements.flatMap((el: any) => patternNames(el));
+  if (id.type === 'ObjectPattern') {
+    return id.properties.flatMap((p: any) =>
+      p.type === 'RestElement' ? patternNames(p.argument) : patternNames(p.value),
+    );
+  }
+  return [];
+}
+
 /**
  * True when a declaration's initializer is itself a function (`() => …`,
  * `async (e) => …`, `function () {…}`). A value that merely *contains* `=>`
@@ -354,9 +417,156 @@ export class ScriptParser {
   }
 
   /**
-   * Parse the script block and extract all relevant parts
+   * Parse the script block and extract all relevant parts.
    */
   parse(script: string): ScriptParseResult {
+    try {
+      return this.parseWithAcorn(script);
+    } catch {
+      return this.parseLegacy(script);
+    }
+  }
+
+  /**
+   * AST parse: top-level declarations plus `state.x = …` assignments anywhere
+   * (the state façade in docs pages assigns inside handlers too).
+   */
+  private parseWithAcorn(script: string): ScriptParseResult {
+    const result: ScriptParseResult = {
+      stateVars: [],
+      computedVars: [],
+      functions: [],
+      declarations: [],
+      imports: [],
+      rawStateObject: null,
+    };
+
+    const ast = acorn.parse(script, ACORN_OPTS) as any;
+    const slice = (node: any) => script.slice(node.start, node.end);
+
+    for (const stmt of ast.body as any[]) {
+      if (stmt.type === 'ImportDeclaration') {
+        result.imports.push(this.importFromAcorn(stmt, slice(stmt)));
+        continue;
+      }
+
+      if (stmt.type === 'FunctionDeclaration' && stmt.id?.name) {
+        result.functions.push({ name: stmt.id.name, code: slice(stmt), params: [] });
+        continue;
+      }
+
+      if (stmt.type !== 'VariableDeclaration') continue;
+
+      for (const decl of stmt.declarations as any[]) {
+        const kind: string = stmt.kind;
+        const init = decl.init;
+        const value = init ? slice(init) : 'undefined';
+
+        if (decl.id?.type === 'ArrayPattern' && isCreateSignalInit(init)) {
+          const names = patternNames(decl.id);
+          if (names.length > 0) {
+            const inner = init.arguments[0] ? slice(init.arguments[0]) : 'undefined';
+            result.stateVars.push({
+              name: names[0],
+              setterName: names.length > 1 ? names[1] : null,
+              value: inner,
+              initialValue: null,
+            });
+          }
+          continue;
+        }
+
+        if (decl.id?.type === 'Identifier' && decl.id.name === 'state' && init?.type === 'ObjectExpression') {
+          result.rawStateObject = slice(init);
+          for (const prop of init.properties as any[]) {
+            const name = propertyName(prop);
+            if (!name) continue;
+            result.stateVars.push({
+              name,
+              value: slice(prop.value).trim(),
+              initialValue: null,
+            });
+          }
+          continue;
+        }
+
+        if (decl.id?.type === 'Identifier' && isFunctionInit(init)) {
+          result.functions.push({
+            name: decl.id.name,
+            code: `${kind} ${decl.id.name} = ${value}`,
+            params: [],
+          });
+          continue;
+        }
+
+        if (decl.id?.type === 'Identifier' && isComputedInit(init)) {
+          result.computedVars.push({
+            name: decl.id.name,
+            code: `${kind} ${decl.id.name} = ${value};`,
+            value,
+          });
+          continue;
+        }
+
+        if (decl.id?.type === 'Identifier') {
+          result.declarations.push({
+            name: decl.id.name,
+            code: `${kind} ${decl.id.name} = ${value};`,
+            value,
+          });
+          continue;
+        }
+
+        // Other destructuring: keep the source so the compiler still emits it.
+        const names = patternNames(decl.id);
+        result.declarations.push({
+          name: names.join(', '),
+          code: `${kind} ${slice(decl.id)} = ${value};`,
+          value,
+        });
+      }
+    }
+
+    const seen = new Set(result.stateVars.map((s) => s.name));
+    walkAst(ast, (node) => {
+      if (node.type !== 'AssignmentExpression' || node.operator !== '=') return;
+      const left = node.left;
+      if (left?.type !== 'MemberExpression' || left.computed) return;
+      if (left.object?.type !== 'Identifier' || left.object.name !== 'state') return;
+      if (left.property?.type !== 'Identifier') return;
+      const name = left.property.name as string;
+      if (seen.has(name)) return;
+      seen.add(name);
+      result.stateVars.push({
+        name,
+        value: slice(node.right),
+        initialValue: null,
+      });
+    });
+
+    return result;
+  }
+
+  private importFromAcorn(stmt: any, code: string): ParsedImport {
+    const source = typeof stmt.source?.value === 'string' ? stmt.source.value : '';
+    const specs: any[] = stmt.specifiers || [];
+    if (specs.length === 1 && specs[0].type === 'ImportDefaultSpecifier') {
+      return { names: [specs[0].local.name], source, code: code.trim(), isDefault: true };
+    }
+    if (specs.length === 1 && specs[0].type === 'ImportNamespaceSpecifier') {
+      return { names: [`* as ${specs[0].local.name}`], source, code: code.trim(), isDefault: true };
+    }
+    // Named imports: keep the exported name (compiler re-emits `import { names }`).
+    const names = specs
+      .filter((s) => s.type === 'ImportSpecifier')
+      .map((s) => (s.imported.type === 'Identifier' ? s.imported.name : String(s.imported.value)));
+    return { names, source, code: code.trim(), isDefault: false };
+  }
+
+  /**
+   * Historical scanner used when Acorn cannot parse the script (partial TS, junk).
+   */
+  private parseLegacy(script: string): ScriptParseResult {
     const result: ScriptParseResult = {
       stateVars: [],
       computedVars: [],
