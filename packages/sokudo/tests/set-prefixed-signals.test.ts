@@ -113,6 +113,22 @@ describe('set-prefixed signal names in templates', () => {
     expect(nested.exprs[0]).toContain('items().map(settings => settings.id)');
   });
 
+  test('does not rewrite a later lexical local referenced from an earlier closure', () => {
+    const closure = transformer.transform(
+      parser.parse('<button onClick={() => { const f = () => settings; let settings = 1; return f(); }}></button>'),
+      [{ name: 'settings', value: 'null' }],
+    );
+    expect(closure.exprs[0]).toContain('() => settings');
+    expect(closure.exprs[0]).not.toContain('settings()');
+
+    const decl = transformer.transform(
+      parser.parse('<button onClick={() => { function f() { return settings; } const settings = 2; return f(); }}></button>'),
+      [{ name: 'settings', value: 'null' }],
+    );
+    expect(decl.exprs[0]).toContain('return settings;');
+    expect(decl.exprs[0]).not.toContain('settings()');
+  });
+
   test('keeps a List alias that matches a set-prefixed signal name', () => {
     const result = transformer.transform(
       parser.parse('<List each={items} as="settings"><span>{settings.label}</span></List>'),

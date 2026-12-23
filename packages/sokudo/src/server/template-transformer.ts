@@ -50,6 +50,55 @@ export class TemplateTransformer {
       const isFn = (n: any) =>
         n && (n.type === 'FunctionDeclaration' || n.type === 'FunctionExpression' || n.type === 'ArrowFunctionExpression');
 
+      // Bindings are visible throughout their lexical region, including earlier
+      // closures and parameter defaults. Collect them before walking children.
+      const collectPattern = (node: any, into: Set<string>) => {
+        if (!node) return;
+        if (node.type === 'Identifier') into.add(node.name);
+        else if (node.type === 'AssignmentPattern') collectPattern(node.left, into);
+        else if (node.type === 'RestElement') collectPattern(node.argument, into);
+        else if (node.type === 'ArrayPattern') {
+          for (const el of node.elements || []) collectPattern(el, into);
+        } else if (node.type === 'ObjectPattern') {
+          for (const prop of node.properties || []) {
+            if (prop.type === 'RestElement') collectPattern(prop.argument, into);
+            else collectPattern(prop.value, into);
+          }
+        }
+      };
+      const collectVars = (node: any, into: Set<string>) => {
+        if (!node || typeof node !== 'object') return;
+        if (isFn(node)) return;
+        if (node.type === 'VariableDeclaration' && node.kind === 'var') {
+          for (const d of node.declarations || []) collectPattern(d.id, into);
+        }
+        for (const key of Object.keys(node)) {
+          if (key === 'start' || key === 'end' || key === 'loc') continue;
+          const child = node[key];
+          if (Array.isArray(child)) {
+            for (const item of child) collectVars(item, into);
+          } else if (child && typeof child.type === 'string') {
+            collectVars(child, into);
+          }
+        }
+      };
+      const hoistBlock = (block: any, into: Set<string>) => {
+        if (!block || block.type !== 'BlockStatement') return;
+        for (const stmt of block.body || []) {
+          if (stmt.type === 'VariableDeclaration' && stmt.kind !== 'var') {
+            for (const d of stmt.declarations || []) collectPattern(d.id, into);
+          } else if ((stmt.type === 'FunctionDeclaration' || stmt.type === 'ClassDeclaration') && stmt.id?.name) {
+            into.add(stmt.id.name);
+          }
+        }
+      };
+      const hoistFor = (node: any, into: Set<string>) => {
+        const init = node.init || node.left;
+        if (init?.type === 'VariableDeclaration' && init.kind !== 'var') {
+          for (const d of init.declarations || []) collectPattern(d.id, into);
+        }
+      };
+
       walk(ast as any, {
         enter(node: any, parent: any) {
           if (isFn(node)) {
@@ -61,8 +110,12 @@ export class TemplateTransformer {
               scopeStack[scopeStack.length - 1].add(node.id.name);
             }
             for (const p of node.params || []) addPattern(p);
+            const fnScope = scopeStack[scopeStack.length - 1];
+            hoistBlock(node.body, fnScope);
+            collectVars(node.body, fnScope);
           } else if (node.type === 'BlockStatement' && !isFn(parent)) {
             scopeStack.push(new Set());
+            hoistBlock(node, scopeStack[scopeStack.length - 1]);
           } else if (node.type === 'CatchClause') {
             scopeStack.push(new Set());
             addPattern(node.param);
@@ -72,6 +125,7 @@ export class TemplateTransformer {
             (node.type === 'ForStatement' || node.type === 'ForInStatement' || node.type === 'ForOfStatement')
           ) {
             scopeStack.push(new Set());
+            hoistFor(node, scopeStack[scopeStack.length - 1]);
           }
 
           if (node.type === 'Identifier') {
