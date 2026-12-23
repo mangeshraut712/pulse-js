@@ -57,47 +57,59 @@ export function usesReactiveScript(code: string): boolean {
   return false;
 }
 
+/** Index after the `>` that ends a tag, honoring quoted attributes and `{…}` values. */
+function skipTag(source: string, start: number): number {
+  let i = start + 1;
+  let quote = '';
+  while (i < source.length) {
+    const c = source[i]!;
+    if (quote) {
+      if (c === quote) quote = '';
+    } else if (c === '"' || c === "'") {
+      quote = c;
+    } else if (c === '{') {
+      i = scanTemplateExpression(source, i).end;
+      continue;
+    } else if (c === '>') {
+      return i + 1;
+    }
+    i++;
+  }
+  return source.length;
+}
+
 /** Drop raw-text bodies (`is:raw`, `<script>`, `<style>`) before scanning markup. */
 function stripRawContent(template: string): string {
   const withoutRaw = template.replace(/<([A-Za-z][\w-]*)([^>]*\sis:raw\b[^>]*)>[\s\S]*?<\/\1>/g, '<$1$2></$1>');
   let out = '';
   let i = 0;
-  let quote = '';
   while (i < withoutRaw.length) {
-    const c = withoutRaw[i]!;
-    if (quote) {
-      out += c;
-      if (c === quote) quote = '';
-      i++;
-      continue;
-    }
-    if (c === '"' || c === "'") {
-      quote = c;
-      out += c;
-      i++;
-      continue;
-    }
-    if (c === '{') {
+    if (withoutRaw[i] === '{') {
       const scanned = scanTemplateExpression(withoutRaw, i);
       out += withoutRaw.slice(i, scanned.end);
       i = scanned.end;
       continue;
     }
-    const rest = withoutRaw.slice(i);
-    // `(?![\w-])` so `<style-box>` is not treated as a raw `<style>` tag.
-    const open = rest.match(/^<(script|style)(?=[\s/>])[^>]*>/i);
-    if (open) {
-      const tag = open[1]!.toLowerCase();
-      const close = new RegExp(`</${tag}(?=[\\s/>]|$)`, 'i');
-      const from = i + open[0].length;
-      const m = close.exec(withoutRaw.slice(from));
-      const end = m ? from + m.index + m[0].length : withoutRaw.length;
-      const gt = m ? withoutRaw.indexOf('>', from + m.index) : -1;
-      out += `<${tag}></${tag}>`;
-      i = gt === -1 ? end : gt + 1;
+    if (withoutRaw[i] === '<') {
+      const rest = withoutRaw.slice(i);
+      // Require a tag boundary so `<style-box>` is not treated as raw `<style>`.
+      const open = rest.match(/^<(script|style)(?=[\s/>])/i);
+      if (open) {
+        const tag = open[1]!.toLowerCase();
+        const tagEnd = skipTag(withoutRaw, i);
+        const close = new RegExp(`</${tag}(?=[\\s/>]|$)`, 'i');
+        const m = close.exec(withoutRaw.slice(tagEnd));
+        const gt = m ? withoutRaw.indexOf('>', tagEnd + m.index) : -1;
+        out += `<${tag}></${tag}>`;
+        i = gt === -1 ? (m ? tagEnd + m.index + m[0].length : withoutRaw.length) : gt + 1;
+        continue;
+      }
+      const end = skipTag(withoutRaw, i);
+      out += withoutRaw.slice(i, end);
+      i = end;
       continue;
     }
-    out += c;
+    out += withoutRaw[i];
     i++;
   }
   return out;
