@@ -87,10 +87,20 @@ function isCreateSignalInit(node: any): boolean {
 }
 
 function propertyName(prop: any): string | null {
-  if (!prop || prop.type !== 'Property' || prop.computed || prop.method) return null;
+  // Data properties only. Shorthand `{ count }` would initialize the signal from
+  // a binding the compiler has not emitted yet; getters/setters are not values.
+  if (!prop || prop.type !== 'Property' || prop.computed || prop.method || prop.shorthand) return null;
+  if (prop.kind && prop.kind !== 'init') return null;
   if (prop.key?.type === 'Identifier') return prop.key.name;
   if (prop.key?.type === 'Literal' && typeof prop.key.value === 'string') return prop.key.value;
   return null;
+}
+
+/** `export const` / `export function` / `export default function` wrap the real declaration. */
+function unwrapExport(stmt: any): any {
+  if (stmt?.type === 'ExportNamedDeclaration' && stmt.declaration) return stmt.declaration;
+  if (stmt?.type === 'ExportDefaultDeclaration' && stmt.declaration) return stmt.declaration;
+  return stmt;
 }
 
 function patternNames(id: any): string[] {
@@ -444,7 +454,8 @@ export class ScriptParser {
     const ast = acorn.parse(script, ACORN_OPTS) as any;
     const slice = (node: any) => script.slice(node.start, node.end);
 
-    for (const stmt of ast.body as any[]) {
+    for (const raw of ast.body as any[]) {
+      const stmt = unwrapExport(raw);
       if (stmt.type === 'ImportDeclaration') {
         result.imports.push(this.importFromAcorn(stmt, slice(stmt)));
         continue;
@@ -476,16 +487,20 @@ export class ScriptParser {
           continue;
         }
 
-        if (decl.id?.type === 'Identifier' && decl.id.name === 'state' && init?.type === 'ObjectExpression') {
-          result.rawStateObject = slice(init);
-          for (const prop of init.properties as any[]) {
-            const name = propertyName(prop);
-            if (!name) continue;
-            result.stateVars.push({
-              name,
-              value: slice(prop.value).trim(),
-              initialValue: null,
-            });
+        // The compiler always emits its own `const state = { … }` façade.
+        // Skip every `state` binding so a non-object initializer cannot declare it twice.
+        if (decl.id?.type === 'Identifier' && decl.id.name === 'state') {
+          if (init?.type === 'ObjectExpression') {
+            result.rawStateObject = slice(init);
+            for (const prop of init.properties as any[]) {
+              const name = propertyName(prop);
+              if (!name) continue;
+              result.stateVars.push({
+                name,
+                value: slice(prop.value).trim(),
+                initialValue: null,
+              });
+            }
           }
           continue;
         }
@@ -550,16 +565,21 @@ export class ScriptParser {
   private importFromAcorn(stmt: any, code: string): ParsedImport {
     const source = typeof stmt.source?.value === 'string' ? stmt.source.value : '';
     const specs: any[] = stmt.specifiers || [];
-    if (specs.length === 1 && specs[0].type === 'ImportDefaultSpecifier') {
-      return { names: [specs[0].local.name], source, code: code.trim(), isDefault: true };
-    }
-    if (specs.length === 1 && specs[0].type === 'ImportNamespaceSpecifier') {
-      return { names: [`* as ${specs[0].local.name}`], source, code: code.trim(), isDefault: true };
-    }
-    // Named imports: keep the exported name (compiler re-emits `import { names }`).
-    const names = specs
+    const defaultSpec = specs.find((s) => s.type === 'ImportDefaultSpecifier');
+    const namespaceSpec = specs.find((s) => s.type === 'ImportNamespaceSpecifier');
+    const named = specs
       .filter((s) => s.type === 'ImportSpecifier')
       .map((s) => (s.imported.type === 'Identifier' ? s.imported.name : String(s.imported.value)));
+
+    if (defaultSpec && named.length === 0) {
+      return { names: [defaultSpec.local.name], source, code: code.trim(), isDefault: true };
+    }
+    if (namespaceSpec && named.length === 0 && !defaultSpec) {
+      return { names: [`* as ${namespaceSpec.local.name}`], source, code: code.trim(), isDefault: true };
+    }
+    // Mixed default+named (and named-only): keep the default local first so
+    // component detection still sees `Nav` in `import Nav, { helper } from …`.
+    const names = defaultSpec ? [defaultSpec.local.name, ...named] : named;
     return { names, source, code: code.trim(), isDefault: false };
   }
 

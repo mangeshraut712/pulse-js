@@ -100,12 +100,12 @@ import { mountPrimitives as dom_mountPrimitives, walk, nodeAt, textAt, setAttr__
 ${hasListPrimitive ? "import { List } from 'sokudo/runtime/list';" : ''}
 ${hasShowPrimitive ? "import { Show } from 'sokudo/runtime/show';" : ''}
 ${imports.map(i => {
-      // reconstruct import statement
+      // Prefer the original statement so mixed default+named imports survive.
+      if (i.code) return i.code.endsWith(';') ? i.code : `${i.code};`;
       if (i.isDefault) {
         return `import ${i.names[0]} from '${i.source}';`;
-      } else {
-        return `import { ${i.names.join(', ')} } from '${i.source}';`;
       }
+      return `import { ${i.names.join(', ')} } from '${i.source}';`;
     }).join('\n')}
 
 `;
