@@ -349,7 +349,11 @@ export class ScriptParser {
           const braceEnd = this.findMatchingBracket(code, i);
           if (braceEnd !== -1) {
             const content = code.slice(i + 1, braceEnd);
-            names = content.split(',').map(s => s.trim().split(' as ')[0]); // simplified
+            // Prefer the local binding (`createEffect as effect` → `effect`).
+            names = content.split(',').map((s) => {
+              const parts = s.trim().split(/\s+as\s+/);
+              return (parts[1] || parts[0] || '').trim();
+            }).filter(Boolean);
             i = braceEnd + 1;
           }
         } else {

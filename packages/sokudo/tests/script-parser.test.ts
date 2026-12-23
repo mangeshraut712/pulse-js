@@ -114,6 +114,14 @@ describe('ScriptParser AST extraction', () => {
     expect(Array.isArray(r.declarations)).toBe(true);
   });
 
+  test('legacy fallback records aliased import locals, not exported names', () => {
+    const r = parser.parse(`
+      import { createEffect as effect } from 'sokudo/runtime';
+      const x: number = 1;
+    `);
+    expect(r.imports[0]?.names).toEqual(['effect']);
+  });
+
   test('export const / export function unwrap to signals and handlers', () => {
     const r = parser.parse(`
       export const [n, setN] = createSignal(1);
