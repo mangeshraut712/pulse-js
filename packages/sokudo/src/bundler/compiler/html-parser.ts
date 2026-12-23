@@ -34,6 +34,86 @@ const INLINE_ELEMENTS = new Set([
   'strong', 'sub', 'sup', 'textarea', 'time', 'u', 'var', 'wbr', 'svg',
 ]);
 
+/** Advance past a quoted string, honoring backslash escapes. `start` is the opening quote. */
+function skipQuoted(input: string, start: number): number {
+  const quote = input[start];
+  let i = start + 1;
+  while (i < input.length) {
+    if (input[i] === '\\') {
+      i += 2;
+      continue;
+    }
+    if (input[i] === quote) return i + 1;
+    i++;
+  }
+  return input.length;
+}
+
+function skipLineComment(input: string, start: number): number {
+  const nl = input.indexOf('\n', start + 2);
+  return nl === -1 ? input.length : nl + 1;
+}
+
+function skipBlockComment(input: string, start: number): number {
+  const end = input.indexOf('*/', start + 2);
+  return end === -1 ? input.length : end + 2;
+}
+
+/**
+ * Read a `{…}` template expression. Braces inside strings, template literals,
+ * and comments do not close the expression, so `{label + "}"}` stays one node.
+ * `openIndex` points at the opening `{`. `end` is the index after the closing `}`.
+ */
+function scanTemplateExpression(input: string, openIndex: number): { code: string; end: number } {
+  let i = openIndex + 1;
+  let depth = 1;
+  while (i < input.length && depth > 0) {
+    const c = input[i];
+    if (c === "'" || c === '"') {
+      i = skipQuoted(input, i);
+      continue;
+    }
+    if (c === '`') {
+      i = skipTemplate(input, i);
+      continue;
+    }
+    if (c === '/' && input[i + 1] === '/') {
+      i = skipLineComment(input, i);
+      continue;
+    }
+    if (c === '/' && input[i + 1] === '*') {
+      i = skipBlockComment(input, i);
+      continue;
+    }
+    if (c === '{') depth++;
+    else if (c === '}') {
+      depth--;
+      if (depth === 0) {
+        return { code: input.slice(openIndex + 1, i).trim(), end: i + 1 };
+      }
+    }
+    i++;
+  }
+  return { code: input.slice(openIndex + 1).trim(), end: input.length };
+}
+
+function skipTemplate(input: string, start: number): number {
+  let i = start + 1;
+  while (i < input.length) {
+    if (input[i] === '\\') {
+      i += 2;
+      continue;
+    }
+    if (input[i] === '`') return i + 1;
+    if (input[i] === '$' && input[i + 1] === '{') {
+      i = scanTemplateExpression(input, i + 1).end;
+      continue;
+    }
+    i++;
+  }
+  return input.length;
+}
+
 function isInlineNode(node: ParsedNode | undefined): boolean {
   if (!node) return false;
   if (node.type === 'text' || node.type === 'expression') return true;
@@ -378,31 +458,11 @@ export class HTMLParser {
       return { type: 'text', content: '' };
     }
 
-    this.consume(1); // consume '{'
-
-    let depth = 1;
-    let code = '';
-
-    while (this.pos < this.input.length && depth > 0) {
-      const char = this.input[this.pos];
-
-      if (char === '{') {
-        depth++;
-      } else if (char === '}') {
-        depth--;
-        if (depth === 0) {
-          this.pos++;
-          break;
-        }
-      }
-
-      code += char;
-      this.pos++;
-    }
-
+    const scanned = scanTemplateExpression(this.input, this.pos);
+    this.pos = scanned.end;
     return {
       type: 'expression',
-      content: code.trim(),
+      content: scanned.code,
     };
   }
 
@@ -411,25 +471,9 @@ export class HTMLParser {
       return { type: 'expression', code: '', dependencies: new Set() };
     }
 
-    const startPos = this.pos;
-    this.consume(1);
-
-    let depth = 1;
-    let code = '';
-
-    while (this.pos < this.input.length && depth > 0) {
-      const char = this.input[this.pos];
-      if (char === '{') depth++;
-      else if (char === '}') {
-        depth--;
-        if (depth === 0) {
-          this.pos++;
-          break;
-        }
-      }
-      code += char;
-      this.pos++;
-    }
+    const scanned = scanTemplateExpression(this.input, this.pos);
+    this.pos = scanned.end;
+    const code = scanned.code;
 
     // Extract dependencies (simple regex)
     const dependencies = new Set<string>();
@@ -440,7 +484,7 @@ export class HTMLParser {
 
     return {
       type: 'expression',
-      code: code.trim(),
+      code,
       dependencies,
     };
   }
