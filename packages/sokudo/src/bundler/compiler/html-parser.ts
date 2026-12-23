@@ -55,15 +55,18 @@ const ACORN_TOKENIZE: acorn.Options = {
 function skipQuoted(input: string, start: number): number {
   const quote = input[start];
   let i = start + 1;
+  let brace = -1;
   while (i < input.length) {
     if (input[i] === '\\') {
       i += 2;
       continue;
     }
     if (input[i] === quote) return i + 1;
+    if (brace === -1 && input[i] === '}') brace = i;
     i++;
   }
-  return input.length;
+  // An unterminated quote must not hide a later template closer.
+  return brace === -1 ? input.length : brace;
 }
 
 function isLineTerminator(ch: string | undefined): boolean {
@@ -71,18 +74,16 @@ function isLineTerminator(ch: string | undefined): boolean {
 }
 
 /**
- * Skip a `//` comment. JavaScript line comments end at `\n`, `\r`, U+2028, or
- * U+2029. A `}` in the comment is syntax when the rest of the input cannot
- * close the expression without it, including nested closers on the same line.
+ * Skip a `//` comment on the fallback path. Acorn already accepted valid
+ * expressions whose `}` sits inside a comment, so a `}` here is a template
+ * closer that the comment swallowed. Stop at that brace or at a line terminator.
  */
-function skipLineComment(input: string, start: number, depth: number): number {
+function skipLineComment(input: string, start: number): number {
   let i = start + 2;
-  let brace = -1;
   while (i < input.length && !isLineTerminator(input[i])) {
-    if (brace === -1 && input[i] === '}') brace = i;
+    if (input[i] === '}') return i;
     i++;
   }
-  if (brace !== -1 && scanTemplateFallback(input, brace + 1, depth) === null) return brace;
   return i;
 }
 
@@ -186,7 +187,7 @@ function scanTemplateFallback(input: string, start: number, depth = 1): number |
       continue;
     }
     if (c === '/' && input[i + 1] === '/') {
-      i = skipLineComment(input, i, depth);
+      i = skipLineComment(input, i);
       continue;
     }
     if (c === '/' && input[i + 1] === '*') {
