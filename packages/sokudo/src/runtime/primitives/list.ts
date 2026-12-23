@@ -21,6 +21,14 @@ export type ListProps = {
 
 type Entry = { key: any; node: Node; item: any; dispose?: () => void };
 
+/** Keep compiled row `{index}` bindings and handlers aligned after keyed moves. */
+function syncRowIndex(node: Node, index: number) {
+  const ctx = (node as any).__pctx as { i?: number; setIndex?: (n: number) => void } | undefined;
+  if (!ctx || ctx.i === index) return;
+  ctx.i = index;
+  ctx.setIndex?.(index);
+}
+
 /**
  * Keyed List — prefix/suffix + Map, then LIS only on the changed middle.
  * Host mode keeps SSR rows in place and adopts them by data-p-key.
@@ -163,6 +171,10 @@ export function List(props: ListProps) {
       }
       prevKeys = newKeys;
       renderedNodes = newKeys.map((k) => cache.get(k)!.node).filter(Boolean);
+      for (let i = 0; i < newKeys.length; i++) {
+        const entry = cache.get(newKeys[i]);
+        if (entry) syncRowIndex(entry.node, startIndex + i);
+      }
       hydrating = false;
       return;
     }
@@ -246,6 +258,10 @@ export function List(props: ListProps) {
         }
         prevKeys = newKeys;
         renderedNodes = newKeys.map((k) => cache.get(k)!.node).filter(Boolean);
+        for (let i = 0; i < newKeys.length; i++) {
+          const entry = cache.get(newKeys[i]);
+          if (entry) syncRowIndex(entry.node, startIndex + i);
+        }
         return;
       }
     }
@@ -375,6 +391,10 @@ export function List(props: ListProps) {
 
     prevKeys = newKeys;
     renderedNodes = newRendered;
+    for (let i = 0; i < newKeys.length; i++) {
+      const entry = cache.get(newKeys[i]);
+      if (entry) syncRowIndex(entry.node, startIndex + i);
+    }
   });
 
   // Host mode: list lives inside host; return host for identity. Otherwise return fragment.
