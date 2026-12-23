@@ -8,7 +8,7 @@
 // new Function), so pages run under a CSP without 'unsafe-eval'.
 // ============================================================================
 
-import { createEffect, type Accessor } from './core.js';
+import { createEffect, createSignal, type Accessor } from './core.js';
 import { P_LIST, P_SHOW, P_KEY, P_COMPONENT, P_PROPS, markKey, markRoot } from './ssr-markers.js';
 
 // ----------------------------------------------------------------------------
@@ -47,6 +47,8 @@ interface RowCtx {
   v: any;
   i: number;
   p: any[];
+  /** Live index accessor so bindings re-run after a keyed move. */
+  getIndex?: Accessor<number>;
 }
 
 const NO_PARENTS: any[] = [];
@@ -197,7 +199,12 @@ export function setAttr(el: Element, name: string, value: any) {
 type Binding = { type: string; path: number[]; name?: string; x: number };
 
 /** Row context as stored on a List row root for delegated events. */
-type RowRef = RowCtx & { t: string };
+type RowRef = RowCtx & { t: string; setIndex?: (index: number) => void };
+
+/** Current row index: live accessor when the row can move, otherwise the captured value. */
+function rowIndex(ctx: RowCtx | null | undefined, fallback: any) {
+  return ctx?.getIndex ? ctx.getIndex() : fallback;
+}
 
 /** True when `el` is not nested inside another List/Show owned by `container`. */
 function ownedByContainer(el: Element, container: Element | DocumentFragment): boolean {
@@ -238,7 +245,7 @@ function applyBindings(
     if (b.type === 'text') {
       effect(() => {
         let value: any;
-        try { value = fn(v, i, p); } catch (e) { value = ''; }
+        try { value = fn(v, typeof i === 'function' ? i() : i, p); } catch (e) { value = ''; }
         (target as Text).data = String(value);
       });
     } else {
@@ -246,7 +253,7 @@ function applyBindings(
       const isProp = name === 'value' || name === 'checked';
       effect(() => {
         let value: any;
-        try { value = fn(v, i, p); } catch (e) { value = ''; }
+        try { value = fn(v, typeof i === 'function' ? i() : i, p); } catch (e) { value = ''; }
         if (isProp) (target as any)[name] = value;
         else setAttr(target as Element, name, value);
       });
@@ -272,7 +279,7 @@ function componentProps(el: Element, exprs: ExprTable | null | undefined, ctx: R
   const fn = resolveRef(exprs, ref);
   if (fn) {
     const c = ctx || rowCtxOf(el, exprs!.t, null);
-    const props = c ? fn(c.v, c.i, c.p) : fn();
+    const props = c ? fn(c.v, c.getIndex ? c.getIndex() : c.i, c.p) : fn();
     return { props, ref };
   }
   return { props: null, ref: null };
@@ -350,6 +357,7 @@ export function mountPrimitives(
   const cv = ctx ? ctx.v : undefined;
   const ci = ctx ? ctx.i : undefined;
   const cp = ctx ? ctx.p : NO_PARENTS;
+  const readIndex = () => rowIndex(ctx, ci);
   const effect = primitives.createEffect;
 
   // Mount Lists
@@ -379,7 +387,7 @@ export function mountPrimitives(
 
         const getEach = () => {
           try {
-            let result = eachFn(cv, ci, cp);
+            let result = eachFn(cv, readIndex(), cp);
             // Unwrap signal accessors: each="{items}" where items is () => T[]
             if (typeof result === 'function') result = result();
             return Array.isArray(result) ? result : [];
@@ -403,18 +411,25 @@ export function mountPrimitives(
 
         el.setAttribute('data-p-list', '1');
 
+        const makeRowCtx = (item: any, index: number): RowRef => {
+          const [getIndex, setIndex] = createSignal(index);
+          return { t: tag, v: item, i: index, p: rowParents, getIndex, setIndex };
+        };
+
         const bindRow = (
           resolve: (path: number[]) => Node | null,
           resolveText: (path: number[]) => Text | null,
           rowRoot: Node, item: any, index: number,
+          rowCtx: RowRef = makeRowCtx(item, index),
         ) => {
           // Delegated events inside the row (any type, incl. Show content rendered
-          // later) find the row item here.
-          (rowRoot as any).__pctx = { t: tag, v: item, i: index, p: rowParents } as RowRef;
-          applyBindings(bindings, x, resolve, resolveText, item, index, rowParents, effect);
+          // later) find the row item here. Index is a signal so keyed moves refresh
+          // `{index}` bindings and nested Show/List closures.
+          (rowRoot as any).__pctx = rowCtx;
+          applyBindings(bindings, x, resolve, resolveText, item, rowCtx.getIndex!, rowParents, effect);
           // Nested primitives (e.g. <Show> inside a <List> row) see the row item.
           if (hasNested && (rowRoot as any).querySelector) {
-            mountPrimitives(rowRoot as HTMLElement, exprs, primitives, templates, { v: item, i: index, p: rowParents });
+            mountPrimitives(rowRoot as HTMLElement, exprs, primitives, templates, rowCtx);
           }
         };
 
@@ -425,9 +440,11 @@ export function mountPrimitives(
           initialNodes,
           children: (item: any, index: number) => {
             const clone = rowTemplate() as DocumentFragment;
-            mountFreshComponents(clone, primitives.components, exprs, { v: item, i: index, p: rowParents });
             const node = clone.firstElementChild || clone;
-            bindRow((p) => nodeAt(clone, p), (p) => textAt(clone, p), node, item, index);
+            const rowCtx = makeRowCtx(item, index);
+            (node as any).__pctx = rowCtx;
+            mountFreshComponents(clone, primitives.components, exprs, rowCtx);
+            bindRow((p) => nodeAt(clone, p), (p) => textAt(clone, p), node, item, index, rowCtx);
             if (keyFn && node instanceof Element) {
               try { markKey(node, keyFn(item, index)); } catch {}
             }
@@ -468,7 +485,7 @@ export function mountPrimitives(
 
         const getWhen = () => {
           try {
-            let result = whenFn(cv, ci, cp);
+            let result = whenFn(cv, readIndex(), cp);
             if (typeof result === 'function') result = result();
             return result;
           } catch (e) { return false; }
@@ -494,7 +511,7 @@ export function mountPrimitives(
         const fallbackText = (t: Text) => {
           effect(() => {
             let v: any;
-            try { v = fallbackFn!(cv, ci, cp); } catch { v = ''; }
+            try { v = fallbackFn!(cv, readIndex(), cp); } catch { v = ''; }
             t.data = v == null ? '' : String(v);
           });
           return t;
@@ -507,7 +524,7 @@ export function mountPrimitives(
         // Hydration: bind the SSR branch in place when it is the "when" branch.
         if (initialNodes.length && offset >= 0 && whenNow) {
           const shift = (p: number[]) => [p[0] + offset, ...p.slice(1)];
-          applyBindings(bindings, x, (p) => nodeAt(el, shift(p)), (p) => textAt(el, shift(p)), cv, ci, cp, effect);
+          applyBindings(bindings, x, (p) => nodeAt(el, shift(p)), (p) => textAt(el, shift(p)), cv, ctx?.getIndex ?? ci, cp, effect);
           // Primitives inside the branch are owned by this Show, not the outer container.
           if (hasNested) mountPrimitives(el as HTMLElement, exprs, { ...primitives, components: undefined }, templates, ctx);
         }
@@ -520,7 +537,7 @@ export function mountPrimitives(
           children: () => {
             const clone = branchTemplate() as DocumentFragment;
             mountFreshComponents(clone, primitives.components, exprs, ctx);
-            applyBindings(bindings, x, (p) => nodeAt(clone, p), (p) => textAt(clone, p), cv, ci, cp, effect);
+            applyBindings(bindings, x, (p) => nodeAt(clone, p), (p) => textAt(clone, p), cv, ctx?.getIndex ?? ci, cp, effect);
             if (hasNested) mountPrimitives(clone, exprs, primitives, templates, ctx);
             return clone;
           }
