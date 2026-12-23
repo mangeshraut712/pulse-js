@@ -20,16 +20,117 @@ export class TemplateTransformer {
     this.extractStyles = !!options.extractStyles;
   }
 
-  private transformExpression(expression: string, stateNames: Set<string>): string {
+  private transformExpression(expression: string, stateNames: Set<string>, locals: Iterable<string> = []): string {
     try {
       const ast = acorn.parseExpressionAt(expression, 0, { ecmaVersion: 2020 });
       let magicString = expression;
       const replacements: { start: number, end: number, value: string }[] = [];
 
+      const scopeStack: Set<string>[] = [new Set(locals)];
+      const isLocal = (name: string) => {
+        for (let i = scopeStack.length - 1; i >= 0; i--) {
+          if (scopeStack[i].has(name)) return true;
+        }
+        return false;
+      };
+      const addPattern = (node: any) => {
+        if (!node) return;
+        if (node.type === 'Identifier') scopeStack[scopeStack.length - 1].add(node.name);
+        else if (node.type === 'AssignmentPattern') addPattern(node.left);
+        else if (node.type === 'RestElement') addPattern(node.argument);
+        else if (node.type === 'ArrayPattern') {
+          for (const el of node.elements || []) addPattern(el);
+        } else if (node.type === 'ObjectPattern') {
+          for (const prop of node.properties || []) {
+            if (prop.type === 'RestElement') addPattern(prop.argument);
+            else addPattern(prop.value);
+          }
+        }
+      };
+      const isFn = (n: any) =>
+        n && (n.type === 'FunctionDeclaration' || n.type === 'FunctionExpression' || n.type === 'ArrowFunctionExpression');
+
+      // Bindings are visible throughout their lexical region, including earlier
+      // closures and parameter defaults. Collect them before walking children.
+      const collectPattern = (node: any, into: Set<string>) => {
+        if (!node) return;
+        if (node.type === 'Identifier') into.add(node.name);
+        else if (node.type === 'AssignmentPattern') collectPattern(node.left, into);
+        else if (node.type === 'RestElement') collectPattern(node.argument, into);
+        else if (node.type === 'ArrayPattern') {
+          for (const el of node.elements || []) collectPattern(el, into);
+        } else if (node.type === 'ObjectPattern') {
+          for (const prop of node.properties || []) {
+            if (prop.type === 'RestElement') collectPattern(prop.argument, into);
+            else collectPattern(prop.value, into);
+          }
+        }
+      };
+      const collectVars = (node: any, into: Set<string>) => {
+        if (!node || typeof node !== 'object') return;
+        if (isFn(node)) return;
+        if (node.type === 'VariableDeclaration' && node.kind === 'var') {
+          for (const d of node.declarations || []) collectPattern(d.id, into);
+        }
+        for (const key of Object.keys(node)) {
+          if (key === 'start' || key === 'end' || key === 'loc') continue;
+          const child = node[key];
+          if (Array.isArray(child)) {
+            for (const item of child) collectVars(item, into);
+          } else if (child && typeof child.type === 'string') {
+            collectVars(child, into);
+          }
+        }
+      };
+      const hoistBlock = (block: any, into: Set<string>) => {
+        if (!block || block.type !== 'BlockStatement') return;
+        for (const stmt of block.body || []) {
+          if (stmt.type === 'VariableDeclaration' && stmt.kind !== 'var') {
+            for (const d of stmt.declarations || []) collectPattern(d.id, into);
+          } else if ((stmt.type === 'FunctionDeclaration' || stmt.type === 'ClassDeclaration') && stmt.id?.name) {
+            into.add(stmt.id.name);
+          }
+        }
+      };
+      const hoistFor = (node: any, into: Set<string>) => {
+        const init = node.init || node.left;
+        if (init?.type === 'VariableDeclaration' && init.kind !== 'var') {
+          for (const d of init.declarations || []) collectPattern(d.id, into);
+        }
+      };
+
       walk(ast as any, {
         enter(node: any, parent: any) {
+          if (isFn(node)) {
+            if (node.type === 'FunctionDeclaration' && node.id?.name) {
+              scopeStack[scopeStack.length - 1].add(node.id.name);
+            }
+            scopeStack.push(new Set());
+            if (node.id?.name && node.type !== 'FunctionDeclaration') {
+              scopeStack[scopeStack.length - 1].add(node.id.name);
+            }
+            for (const p of node.params || []) addPattern(p);
+            // Parameter defaults run in the parameter scope. Body bindings are
+            // not visible there, so they are hoisted when the body block is entered.
+          } else if (node.type === 'BlockStatement') {
+            scopeStack.push(new Set());
+            const blockScope = scopeStack[scopeStack.length - 1];
+            hoistBlock(node, blockScope);
+            if (isFn(parent)) collectVars(node, blockScope);
+          } else if (node.type === 'CatchClause') {
+            scopeStack.push(new Set());
+            addPattern(node.param);
+          } else if (node.type === 'VariableDeclarator') {
+            addPattern(node.id);
+          } else if (
+            (node.type === 'ForStatement' || node.type === 'ForInStatement' || node.type === 'ForOfStatement')
+          ) {
+            scopeStack.push(new Set());
+            hoistFor(node, scopeStack[scopeStack.length - 1]);
+          }
+
           if (node.type === 'Identifier') {
-            if (stateNames.has(node.name)) {
+            if (stateNames.has(node.name) && !isLocal(node.name)) {
               let isSafeToReplace = true;
 
               if (parent && parent.type === 'MemberExpression') {
@@ -48,9 +149,8 @@ export class TemplateTransformer {
                 }
               }
 
-              const isSetter = node.name.startsWith('set');
-              if (isSetter) isSafeToReplace = false;
-
+              // Setter names (`setCount`) are not in `stateNames`; only signal /
+              // memo accessors are. Locals and List row aliases shadow those names.
               if (parent && parent.type === 'CallExpression' && parent.callee === node) {
                 isSafeToReplace = false;
               }
@@ -64,6 +164,19 @@ export class TemplateTransformer {
                 });
               }
             }
+          }
+        },
+        leave(node: any, parent: any) {
+          if (isFn(node)) {
+            scopeStack.pop();
+          } else if (node.type === 'BlockStatement') {
+            scopeStack.pop();
+          } else if (node.type === 'CatchClause') {
+            scopeStack.pop();
+          } else if (
+            node.type === 'ForStatement' || node.type === 'ForInStatement' || node.type === 'ForOfStatement'
+          ) {
+            scopeStack.pop();
           }
         }
       });
@@ -181,14 +294,14 @@ export class TemplateTransformer {
           scope._listBindings.push({
             type: 'text',
             path: [...path],
-            x: valueRef(this.transformExpression(content, stateNames), scope._rowVars),
+            x: valueRef(this.transformExpression(content, stateNames, scope._rowVars || []), scope._rowVars),
           });
           // Placeholder for text node
           return ` `;
         }
 
         if (isDependent) {
-          const expressionCode = this.transformExpression(content, stateNames);
+          const expressionCode = this.transformExpression(content, stateNames, scope._rowVars || []);
 
           bindings.push({
             type: 'text',
@@ -234,7 +347,7 @@ export class TemplateTransformer {
           const rowVars: string[] = scope._rowVars || [];
           const eachAttr = node.attributes?.get('each');
           let eachExpr = attrCode(eachAttr);
-          if (eachExpr) eachExpr = this.transformExpression(eachExpr, stateNames);
+          if (eachExpr) eachExpr = this.transformExpression(eachExpr, stateNames, rowVars);
 
           const asAttr = node.attributes?.get('as');
           const asVar = (typeof asAttr === 'string' ? asAttr : asAttr?.code) || 'item';
@@ -249,7 +362,7 @@ export class TemplateTransformer {
           if (keyExpr && typeof keyAttr === 'string' && !/^\{[\s\S]*\}$/.test(keyAttr.trim()) && /^[A-Za-z_$][\w$]*$/.test(keyExpr.trim())) {
             keyExpr = `${asVar}.${keyExpr.trim()}`;
           }
-          if (keyExpr) keyExpr = this.transformExpression(keyExpr, stateNames);
+          if (keyExpr) keyExpr = this.transformExpression(keyExpr, stateNames, itemVars);
 
           let attrs = eachExpr ? ` each="${tag}:${valueRef(eachExpr, rowVars)}"` : '';
           if (keyExpr) attrs += ` key="${valueRef(keyExpr, itemVars)}"`;
@@ -271,14 +384,14 @@ export class TemplateTransformer {
         if (originalTagName === 'Show') {
           const whenAttr = node.attributes?.get('when');
           let whenExpr = attrCode(whenAttr);
-          if (whenExpr) whenExpr = this.transformExpression(whenExpr, stateNames);
+          if (whenExpr) whenExpr = this.transformExpression(whenExpr, stateNames, scope._rowVars || []);
 
           const fallbackAttr = node.attributes?.get('fallback');
           // fallback={expr} is an expression; fallback="text" a string literal.
           let fallbackExpr: string | undefined;
           if (fallbackAttr !== undefined && fallbackAttr !== null) {
             const isExpr = typeof fallbackAttr !== 'string' || /^\{[\s\S]*\}$/.test(fallbackAttr.trim());
-            fallbackExpr = isExpr ? this.transformExpression(attrCode(fallbackAttr)!, stateNames) : JSON.stringify(fallbackAttr);
+            fallbackExpr = isExpr ? this.transformExpression(attrCode(fallbackAttr)!, stateNames, scope._rowVars || []) : JSON.stringify(fallbackAttr);
           }
 
           const rowVars: string[] = scope._rowVars || [];
@@ -308,7 +421,7 @@ export class TemplateTransformer {
             if (key === 'style') return;
             const isExpr = typeof val !== 'string' || /^\{[\s\S]*\}$/.test(val.trim());
             if (isExpr) {
-              const code = this.transformExpression(attrCode(val)!, stateNames);
+              const code = this.transformExpression(attrCode(val)!, stateNames, scope._rowVars || []);
               entries.push(`get ${JSON.stringify(key)}() { return (${code}); }`);
             } else {
               entries.push(`${JSON.stringify(key)}: ${JSON.stringify(decodeEntities(val))}`);
@@ -396,7 +509,7 @@ export class TemplateTransformer {
               // onClick={fn} / onClick={() => ...} / onclick="fn()" all compile to a closure.
               const code = typeof val !== 'string' ? val.code
                 : (valStr.startsWith('{') && valStr.endsWith('}')) ? valStr.slice(1, -1) : valStr;
-              attrsStr += ` data-on-${key.slice(2).toLowerCase()}="${handlerRef(this.transformExpression(code, stateNames), scope._rowVars || [])}"`;
+              attrsStr += ` data-on-${key.slice(2).toLowerCase()}="${handlerRef(this.transformExpression(code, stateNames, scope._rowVars || []), scope._rowVars || [])}"`;
               return;
             }
 
@@ -416,7 +529,7 @@ export class TemplateTransformer {
                   type: 'attribute',
                   path: [...path],
                   name: key,
-                  x: valueRef(this.transformExpression(expr, stateNames), scope._rowVars),
+                  x: valueRef(this.transformExpression(expr, stateNames, scope._rowVars || []), scope._rowVars),
                 });
                 return;
               }
@@ -426,7 +539,7 @@ export class TemplateTransformer {
             // like class={`btn btn-${variant}`}). Do NOT embed raw ` / ${ into static HTML —
             // that breaks the outer _tpl.innerHTML = `...` template literal.
             if (expr !== null && !isInScope) {
-              const expressionCode = this.transformExpression(expr, stateNames);
+              const expressionCode = this.transformExpression(expr, stateNames, scope._rowVars || []);
               bindings.push({
                 type: 'attribute',
                 path: [...path],
@@ -440,7 +553,7 @@ export class TemplateTransformer {
                 type: 'attribute',
                 path: [...path],
                 name: key,
-                x: valueRef(this.transformExpression(expr, stateNames), scope._rowVars),
+                x: valueRef(this.transformExpression(expr, stateNames, scope._rowVars || []), scope._rowVars),
               });
             } else if (expr !== null) {
               attrsStr += ` ${key}=""`;
