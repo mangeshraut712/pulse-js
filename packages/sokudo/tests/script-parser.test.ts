@@ -113,6 +113,63 @@ describe('ScriptParser AST extraction', () => {
     expect(r).toBeDefined();
     expect(Array.isArray(r.declarations)).toBe(true);
   });
+
+  test('legacy fallback records aliased import locals, not exported names', () => {
+    const r = parser.parse(`
+      import { createEffect as effect } from 'sokudo/runtime';
+      const x: number = 1;
+    `);
+    expect(r.imports[0]?.names).toEqual(['effect']);
+  });
+
+  test('export const / export function unwrap to signals and handlers', () => {
+    const r = parser.parse(`
+      export const [n, setN] = createSignal(1);
+      export function inc() { setN(n() + 1); }
+      export const label = 'hi';
+    `);
+    expect(r.stateVars.map((s) => ({ name: s.name, setterName: s.setterName, value: s.value }))).toEqual([
+      { name: 'n', setterName: 'setN', value: '1' },
+    ]);
+    expect(r.functions.map((f) => f.name)).toEqual(['inc']);
+    expect(r.functions[0].code.startsWith('function inc')).toBe(true);
+    expect(r.declarations.map((d) => d.name)).toEqual(['label']);
+  });
+
+  test('mixed default and named imports keep both bindings', () => {
+    const r = parser.parse(`import helper, { format } from './util';`);
+    expect(r.imports).toEqual([
+      {
+        names: ['helper', 'format'],
+        source: './util',
+        code: "import helper, { format } from './util';",
+        isDefault: false,
+      },
+    ]);
+  });
+
+  test('non-object const state is skipped so the façade is not declared twice', () => {
+    const r = parser.parse(`const state = window.foo;\nconst [n, setN] = createSignal(0);`);
+    expect(r.declarations.map((d) => d.name)).toEqual([]);
+    expect(r.stateVars.map((s) => s.name)).toEqual(['n']);
+    expect(r.rawStateObject).toBeNull();
+  });
+
+  test('state object shorthand and accessors are ignored', () => {
+    const r = parser.parse(`
+      const count = 1;
+      const state = {
+        count,
+        n: 2,
+        get doubled() { return 2; },
+        set doubled(v) {},
+      };
+    `);
+    expect(r.stateVars.map((s) => ({ name: s.name, value: s.value }))).toEqual([
+      { name: 'n', value: '2' },
+    ]);
+    expect(r.declarations.map((d) => d.name)).toEqual(['count']);
+  });
 });
 
 describe('ScriptParser compile regressions', () => {
@@ -134,5 +191,121 @@ describe('ScriptParser compile regressions', () => {
     expect(code).toContain('get_n');
     expect(code).toMatch(/_b\d+\.data = String\(n\(\)\)/);
     expect(code).toContain('path');
+  });
+
+  test('exported createSignal still compiles a live signal', async () => {
+    const compiler = new ComponentCompiler(
+      createDefaultConfig({}),
+      new ScriptParser(),
+      new TemplateTransformer(),
+    );
+    const code = await compiler.compile('exported.pulse', `<script>
+  export const [n, setN] = createSignal(1);
+</script>
+<p class="n">{n}</p>
+`);
+    expect(code).toContain('createSignal(1)');
+    expect(code).toContain('get_n');
+    expect(code).toMatch(/_b\d+\.data = String\(n\(\)\)/);
+  });
+
+  test('mixed import still registers a named component after a lowercase default', async () => {
+    const compiler = new ComponentCompiler(
+      createDefaultConfig({}),
+      new ScriptParser(),
+      new TemplateTransformer(),
+    );
+    const parsed = new ScriptParser().parse(`import helper, { Badge } from './Badge.pulse';`);
+    expect(parsed.imports[0].names).toEqual(['helper', 'Badge']);
+    const code = await compiler.compile('mixed-comp.pulse', `<script>
+  import helper, { Badge } from './Badge.pulse';
+</script>
+<Badge />
+`);
+    expect(code).toContain("import helper, { Badge } from './Badge.pulse';");
+    expect(code).toMatch(/components:\s*\{[\s\S]*Badge:\s*Badge/);
+  });
+
+  test('aliased component imports register the local binding', async () => {
+    const compiler = new ComponentCompiler(
+      createDefaultConfig({}),
+      new ScriptParser(),
+      new TemplateTransformer(),
+    );
+    const parsed = new ScriptParser().parse(`import { Nav as Header } from './Nav.pulse';`);
+    expect(parsed.imports[0].names).toEqual(['Header']);
+    const code = await compiler.compile('alias.pulse', `<script>
+  import { Nav as Header } from './Nav.pulse';
+</script>
+<Header />
+`);
+    expect(code).toContain("import { Nav as Header } from './Nav.pulse';");
+    expect(code).toMatch(/components:\s*\{[\s\S]*Header:\s*Header/);
+    expect(code).not.toMatch(/Nav:\s*Nav/);
+  });
+
+  test('an import alias of createSignal is not imported twice', async () => {
+    const compiler = new ComponentCompiler(
+      createDefaultConfig({}),
+      new ScriptParser(),
+      new TemplateTransformer(),
+    );
+    const code = await compiler.compile('collide.pulse', `<script>
+  import { signal as createSignal } from './util';
+  const [n, setN] = createSignal(0);
+</script>
+<p>{n}</p>
+`);
+    expect(code).toContain("import { signal as createSignal } from './util';");
+    expect(code).not.toMatch(/import \{[^}]*\bcreateSignal\b[^}]*\} from 'sokudo\/runtime'/);
+  });
+
+  test('mixed imports are re-emitted with the default binding', async () => {
+    const compiler = new ComponentCompiler(
+      createDefaultConfig({}),
+      new ScriptParser(),
+      new TemplateTransformer(),
+    );
+    const code = await compiler.compile('mixed.pulse', `<script>
+  import helper, { format } from './util';
+  const [n, setN] = createSignal(0);
+</script>
+<p>{n}{format(helper)}</p>
+`);
+    expect(code).toContain("import helper, { format } from './util';");
+    expect(code).not.toMatch(/import \{ format \} from '\.\/util'/);
+  });
+
+  test('non-object state binding does not redeclare the compiled façade', async () => {
+    const compiler = new ComponentCompiler(
+      createDefaultConfig({}),
+      new ScriptParser(),
+      new TemplateTransformer(),
+    );
+    const code = await compiler.compile('state-skip.pulse', `<script>
+  const state = { count: 0 };
+  const [n, setN] = createSignal(1);
+</script>
+<p>{n}{state.count}</p>
+`);
+    expect(code.match(/const state = \{/g)?.length).toBe(1);
+
+    const skipped = await compiler.compile('state-nonobject.pulse', `<script>
+  const state = { n: 0 };
+  const other = 1;
+</script>
+<p>{other}</p>
+`);
+    // A later non-object `state` must not appear as a second declaration.
+    const rebound = await compiler.compile('state-rebind.pulse', `<script>
+  const snapshot = 1;
+  const state = snapshot;
+  const [n, setN] = createSignal(snapshot);
+</script>
+<p>{n}</p>
+`);
+    expect(skipped).toContain('const other = 1');
+    expect(rebound.match(/\bconst state\b/g)?.length).toBe(1);
+    expect(rebound).not.toContain('const state = snapshot');
   });
 });

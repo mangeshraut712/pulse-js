@@ -92,20 +92,27 @@ export class ComponentCompiler {
     const importedNames = new Set(imports.flatMap((i) => i.names));
     const extraCore = ['createMemo', 'batch', 'onCleanup', 'untrack', 'createSelector', 'createRoot']
       .filter((name) => !importedNames.has(name) && new RegExp(`\\b${name}\\s*\\(`).test(scriptContent));
-    const coreImports = ['createSignal', 'createEffect', ...extraCore].join(', ');
+    const coreImports = ['createSignal', 'createEffect', ...extraCore].filter((name) => !importedNames.has(name));
+    const domImports = [
+      importedNames.has('dom_mountPrimitives') ? '' : 'mountPrimitives as dom_mountPrimitives',
+      importedNames.has('walk') ? '' : 'walk',
+      importedNames.has('nodeAt') ? '' : 'nodeAt',
+      importedNames.has('textAt') ? '' : 'textAt',
+      importedNames.has('setAttr') ? '' : 'setAttr',
+    ].filter(Boolean);
 
     let moduleCode = `
-import { ${coreImports} } from 'sokudo/runtime';
-import { mountPrimitives as dom_mountPrimitives, walk, nodeAt, textAt, setAttr__DELEGATE_IMPORT__ } from 'sokudo/runtime/dom';
-${hasListPrimitive ? "import { List } from 'sokudo/runtime/list';" : ''}
-${hasShowPrimitive ? "import { Show } from 'sokudo/runtime/show';" : ''}
+${coreImports.length ? `import { ${coreImports.join(', ')} } from 'sokudo/runtime';` : ''}
+${domImports.length ? `import { ${domImports.join(', ')}__DELEGATE_IMPORT__ } from 'sokudo/runtime/dom';` : ''}
+${hasListPrimitive && !importedNames.has('List') ? "import { List } from 'sokudo/runtime/list';" : ''}
+${hasShowPrimitive && !importedNames.has('Show') ? "import { Show } from 'sokudo/runtime/show';" : ''}
 ${imports.map(i => {
-      // reconstruct import statement
+      // Prefer the original statement so mixed default+named imports survive.
+      if (i.code) return i.code.endsWith(';') ? i.code : `${i.code};`;
       if (i.isDefault) {
         return `import ${i.names[0]} from '${i.source}';`;
-      } else {
-        return `import { ${i.names.join(', ')} } from '${i.source}';`;
       }
+      return `import { ${i.names.join(', ')} } from '${i.source}';`;
     }).join('\n')}
 
 `;
@@ -373,11 +380,11 @@ export default function ${componentName}(props) {
       // Imports are top level.
       // We need to pass the component functions.
       // The runtime expects { name: CompFn }
-      const componentImports = imports.filter(i => /^[A-Z]/.test(i.names[0]));
-      if (componentImports.length > 0) {
+      const componentLocals = [...new Set(imports.flatMap(i => i.names).filter(n => /^[A-Z]/.test(n)))];
+      if (componentLocals.length > 0) {
         moduleCode += `       components: { \n`;
-        componentImports.forEach(i => {
-          moduleCode += `         ${i.names[0]}: ${i.names[0]}, \n`;
+        componentLocals.forEach(name => {
+          moduleCode += `         ${name}: ${name}, \n`;
         });
         moduleCode += `       }\n`;
       }

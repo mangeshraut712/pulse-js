@@ -12,6 +12,7 @@ Historical entries for **v0.6.0–v0.15.0** are reconstructed from the project's
 
 ### Fixed
 
+- **Acorn script parsing keeps exports, mixed imports, and the `state` façade.** `export const` / `export function` are unwrapped, `import helper, { format }` keeps the default binding, non-object `const state = …` is skipped so `state` is not declared twice, and shorthand / getter / setter properties on a `state` literal are ignored. Named components after a lowercase default, and aliased component locals, are registered under the binding the module actually imports. The legacy scanner fallback records those same local names.
 - **Component scripts are parsed with Acorn.** A string ending in a backslash (`"C:\\"`), a regex or comment containing `}`, a `state.x =` inside a string, or declarations without semicolons no longer hide later `createSignal` / handler / state declarations. Unparsable scripts still fall back to the previous scanner.
 
 ### Changed
