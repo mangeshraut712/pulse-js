@@ -567,9 +567,12 @@ export class ScriptParser {
     const specs: any[] = stmt.specifiers || [];
     const defaultSpec = specs.find((s) => s.type === 'ImportDefaultSpecifier');
     const namespaceSpec = specs.find((s) => s.type === 'ImportNamespaceSpecifier');
+    // Local bindings, not exported names: the compiler registers components and
+    // skips duplicate runtime imports by the identifier the module actually binds.
     const named = specs
       .filter((s) => s.type === 'ImportSpecifier')
-      .map((s) => (s.imported.type === 'Identifier' ? s.imported.name : String(s.imported.value)));
+      .map((s) => s.local?.name)
+      .filter((n): n is string => !!n);
 
     if (defaultSpec && named.length === 0) {
       return { names: [defaultSpec.local.name], source, code: code.trim(), isDefault: true };

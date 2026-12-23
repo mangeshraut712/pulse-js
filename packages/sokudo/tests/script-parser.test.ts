@@ -201,6 +201,57 @@ describe('ScriptParser compile regressions', () => {
     expect(code).toMatch(/_b\d+\.data = String\(n\(\)\)/);
   });
 
+  test('mixed import still registers a named component after a lowercase default', async () => {
+    const compiler = new ComponentCompiler(
+      createDefaultConfig({}),
+      new ScriptParser(),
+      new TemplateTransformer(),
+    );
+    const parsed = new ScriptParser().parse(`import helper, { Badge } from './Badge.pulse';`);
+    expect(parsed.imports[0].names).toEqual(['helper', 'Badge']);
+    const code = await compiler.compile('mixed-comp.pulse', `<script>
+  import helper, { Badge } from './Badge.pulse';
+</script>
+<Badge />
+`);
+    expect(code).toContain("import helper, { Badge } from './Badge.pulse';");
+    expect(code).toMatch(/components:\s*\{[\s\S]*Badge:\s*Badge/);
+  });
+
+  test('aliased component imports register the local binding', async () => {
+    const compiler = new ComponentCompiler(
+      createDefaultConfig({}),
+      new ScriptParser(),
+      new TemplateTransformer(),
+    );
+    const parsed = new ScriptParser().parse(`import { Nav as Header } from './Nav.pulse';`);
+    expect(parsed.imports[0].names).toEqual(['Header']);
+    const code = await compiler.compile('alias.pulse', `<script>
+  import { Nav as Header } from './Nav.pulse';
+</script>
+<Header />
+`);
+    expect(code).toContain("import { Nav as Header } from './Nav.pulse';");
+    expect(code).toMatch(/components:\s*\{[\s\S]*Header:\s*Header/);
+    expect(code).not.toMatch(/Nav:\s*Nav/);
+  });
+
+  test('an import alias of createSignal is not imported twice', async () => {
+    const compiler = new ComponentCompiler(
+      createDefaultConfig({}),
+      new ScriptParser(),
+      new TemplateTransformer(),
+    );
+    const code = await compiler.compile('collide.pulse', `<script>
+  import { signal as createSignal } from './util';
+  const [n, setN] = createSignal(0);
+</script>
+<p>{n}</p>
+`);
+    expect(code).toContain("import { signal as createSignal } from './util';");
+    expect(code).not.toMatch(/import \{[^}]*\bcreateSignal\b[^}]*\} from 'sokudo\/runtime'/);
+  });
+
   test('mixed imports are re-emitted with the default binding', async () => {
     const compiler = new ComponentCompiler(
       createDefaultConfig({}),
