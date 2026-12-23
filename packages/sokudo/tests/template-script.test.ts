@@ -1,0 +1,148 @@
+/**
+ * SFC section split: only root-level setup <script> / component <style> are
+ * extracted. Nested JSON-LD, external scripts, and markup <style> stay in the
+ * template so a page can ship structured data without losing its setup block.
+ */
+import { describe, test, expect } from 'bun:test';
+import { UnifiedParser, splitSections } from '../src/bundler/compiler/unified-parser';
+import { ComponentCompiler } from '../src/server/component-compiler';
+import { ScriptParser } from '../src/server/script-parser';
+import { TemplateTransformer } from '../src/server/template-transformer';
+import { createDefaultConfig } from '../src/bundler/types';
+import { buildFixture } from './helpers/fixture';
+
+const parser = new UnifiedParser();
+
+describe('splitSections: root setup vs template raw text', () => {
+  test('nested JSON-LD stays in the template when there is no setup block', () => {
+    const source = `<main>
+  <script type="application/ld+json">{"@context": "https://schema.org", "name": "x"}</script>
+  <p>hi</p>
+</main>`;
+    const sections = splitSections(source);
+    expect(sections.script.trim()).toBe('');
+    expect(sections.template).toContain('application/ld+json');
+    expect(sections.template).toContain('<p>hi</p>');
+    const ast: any = parser.parse(source, 'index.pulse');
+    expect(ast.script.type).toBe('empty');
+    expect(ast.template.code).toContain('application/ld+json');
+  });
+
+  test('JSON-LD before the setup script does not steal component logic', () => {
+    const source = `<script type="application/ld+json">{"name":"x"}</script>
+<script>
+  const name = 'hello';
+</script>
+<p>{name}</p>`;
+    const sections = splitSections(source);
+    expect(sections.script).toContain("const name = 'hello'");
+    expect(sections.script).not.toContain('application/ld+json');
+    expect(sections.template).toContain('application/ld+json');
+    expect(sections.template).toContain('<p>{name}</p>');
+  });
+
+  test('an external script before setup stays in the template', () => {
+    const source = `<script src="/analytics.js"></script>
+<script>
+  const name = 'hello';
+</script>
+<p>{name}</p>`;
+    const sections = splitSections(source);
+    expect(sections.script).toContain("const name = 'hello'");
+    expect(sections.template).toContain('<script src="/analytics.js"></script>');
+  });
+
+  test('nested <style> stays in markup; the root component stylesheet is extracted', () => {
+    const source = `<main><style>p { color: blue; }</style><p>hi</p></main>
+<style>body { color: green; }</style>`;
+    const sections = splitSections(source);
+    expect(sections.styles).toContain('body { color: green; }');
+    expect(sections.styles).not.toContain('color: blue');
+    expect(sections.template).toContain('<style>p { color: blue; }</style>');
+    expect(sections.template).not.toContain('color: green');
+  });
+
+  test('a <style> string inside the setup script is not treated as component CSS', () => {
+    const source = `<script>
+  const snippet = '<style>.not-a-style { color: red }</style>';
+</script>
+<p>hi</p>
+<style>p { color: green; }</style>`;
+    const sections = splitSections(source);
+    expect(sections.script).toContain('.not-a-style');
+    expect(sections.styles).toContain('color: green');
+    expect(sections.styles).not.toContain('not-a-style');
+  });
+});
+
+describe('compiler: JSON-LD pages still compile and render', () => {
+  test('nested JSON-LD compiles instead of being parsed as the setup script', async () => {
+    const compiler = new ComponentCompiler(
+      createDefaultConfig({}),
+      new ScriptParser(),
+      new TemplateTransformer(),
+    );
+    const code = await compiler.compile('index.pulse', `<main>
+  <script type="application/ld+json">{"@context": "https://schema.org", "name": "x"}</script>
+  <p>hi</p>
+</main>`);
+    expect(code).toContain('application/ld+json');
+    expect(code).toContain('hi');
+  });
+
+  test('setup after JSON-LD still compiles a live binding', async () => {
+    const compiler = new ComponentCompiler(
+      createDefaultConfig({}),
+      new ScriptParser(),
+      new TemplateTransformer(),
+    );
+    const code = await compiler.compile('index.pulse', `<script type="application/ld+json">{"name":"x"}</script>
+<script>
+  const [n, setN] = createSignal(1);
+</script>
+<p class="n">{n}</p>`);
+    expect(code).toContain('createSignal(1)');
+    expect(code).toMatch(/_b\d+\.data = String\(n\(\)\)/);
+  });
+
+  test('built page keeps JSON-LD and interpolates setup state', async () => {
+    const data = '<script type="application/ld+json">{"@context": "https://schema.org", "name": "x"}</script>';
+    const fx = await buildFixture({
+      'src/pages/index.pulse': `<script type="application/ld+json">{"@context": "https://schema.org", "name": "x"}</script>
+<script>
+  const name = 'hello';
+</script>
+<main>
+  ${data}
+  <p>{name}</p>
+</main>`,
+    });
+    try {
+      expect(fx.app()).toContain('application/ld+json');
+      expect(fx.app()).toContain('<p>hello</p>');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test('JSON-LD before a signal setup still hydrates as an interactive page', async () => {
+    const fx = await buildFixture({
+      'src/pages/index.pulse': `<script type="application/ld+json">{"name":"x"}</script>
+<script>
+  const [n, setN] = createSignal(1);
+</script>
+<button onClick={() => setN(n() + 1)}>{n()}</button>`,
+    });
+    try {
+      expect(fx.app()).toContain('application/ld+json');
+      expect(fx.html()).toContain('<script type="module"');
+      const hydrated = await fx.hydrate();
+      expect(hydrated.errors).toEqual([]);
+      expect(document.querySelector('button')?.textContent).toBe('1');
+      document.querySelector('button')?.click();
+      expect(document.querySelector('button')?.textContent).toBe('2');
+    } finally {
+      fx.cleanup();
+    }
+  });
+});
