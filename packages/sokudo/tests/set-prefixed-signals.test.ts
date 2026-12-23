@@ -98,6 +98,30 @@ describe('set-prefixed signal names in templates', () => {
     expect(result.exprs[0]).not.toContain('setSettings()');
   });
 
+  test('does not rewrite handler parameters or nested locals named settings', () => {
+    const param = transformer.transform(
+      parser.parse('<button onClick={(settings) => save(settings)}></button>'),
+      [{ name: 'settings', value: 'null' }],
+    );
+    expect(param.exprs[0]).toContain('(settings) => save(settings)');
+    expect(param.exprs[0]).not.toContain('settings()');
+
+    const nested = transformer.transform(
+      parser.parse('<button onClick={() => items.map(settings => settings.id)}></button>'),
+      [{ name: 'settings', value: '[]' }, { name: 'items', value: '[]' }],
+    );
+    expect(nested.exprs[0]).toContain('items().map(settings => settings.id)');
+  });
+
+  test('keeps a List alias that matches a set-prefixed signal name', () => {
+    const result = transformer.transform(
+      parser.parse('<List each={items} as="settings"><span>{settings.label}</span></List>'),
+      [{ name: 'items', value: '[]' }, { name: 'settings', value: 'null' }],
+    );
+    expect(result.exprs).toContain('(settings) => (settings.label)');
+    expect(result.exprs.some((e) => e.includes('settings().label'))).toBe(false);
+  });
+
   test('mounted settings.theme renders the value and updates after a write', async () => {
     const el = await mount(`<script>
 const [settings, setSettings] = createSignal({ theme: 'dark' });
