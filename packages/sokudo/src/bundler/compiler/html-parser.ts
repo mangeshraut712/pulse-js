@@ -3,6 +3,8 @@
 // Proper HTML parser using state machine
 // ============================================================================
 
+import * as acorn from 'acorn';
+
 export interface ParsedNode {
   type: 'element' | 'text' | 'comment' | 'expression';
   tag?: string;
@@ -33,6 +35,250 @@ const INLINE_ELEMENTS = new Set([
   'img', 'input', 'kbd', 'label', 'mark', 'q', 's', 'samp', 'select', 'small', 'span',
   'strong', 'sub', 'sup', 'textarea', 'time', 'u', 'var', 'wbr', 'svg',
 ]);
+
+interface AcornToken {
+  type: { label: string };
+  start: number;
+  end: number;
+}
+
+interface AcornTokenizer {
+  getToken(): AcornToken;
+}
+
+const ACORN_TOKENIZE: acorn.Options = {
+  ecmaVersion: 'latest',
+  sourceType: 'module',
+};
+
+/** Advance past a quoted string, honoring backslash escapes. `start` is the opening quote. */
+function skipQuoted(input: string, start: number): number {
+  const quote = input[start];
+  let i = start + 1;
+  let brace = -1;
+  while (i < input.length) {
+    if (input[i] === '\\') {
+      i += 2;
+      continue;
+    }
+    if (input[i] === quote) return i + 1;
+    if (brace === -1 && input[i] === '}') brace = i;
+    i++;
+  }
+  // An unterminated quote must not hide a later template closer.
+  return brace === -1 ? input.length : brace;
+}
+
+function isLineTerminator(ch: string | undefined): boolean {
+  return ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029';
+}
+
+/**
+ * Skip a `//` comment on the fallback path. Acorn already accepted valid
+ * expressions whose `}` sits inside a comment, so a `}` here is a template
+ * closer that the comment swallowed. Stop at that brace or at a line terminator.
+ */
+function skipLineComment(input: string, start: number): number {
+  let i = start + 2;
+  while (i < input.length && !isLineTerminator(input[i])) {
+    if (input[i] === '}') return i;
+    i++;
+  }
+  return i;
+}
+
+const REGEX_PREFIX_KEYWORDS = new Set([
+  'return', 'throw', 'case', 'typeof', 'void', 'delete', 'new', 'in', 'instanceof', 'yield', 'await',
+]);
+
+function skipRegex(input: string, start: number): number {
+  let i = start + 1;
+  let inClass = false;
+  while (i < input.length) {
+    const c = input[i];
+    if (c === '\\') {
+      i += 2;
+      continue;
+    }
+    if (c === '[') inClass = true;
+    else if (c === ']') inClass = false;
+    else if (c === '/' && !inClass) {
+      i++;
+      while (i < input.length && /[A-Za-z]/.test(input[i]!)) i++;
+      return i;
+    } else if (isLineTerminator(c)) {
+      return i;
+    }
+    i++;
+  }
+  return input.length;
+}
+
+function skipBlockComment(input: string, start: number): number {
+  const end = input.indexOf('*/', start + 2);
+  return end === -1 ? input.length : end + 2;
+}
+
+/**
+ * Tokenize a `{…}` expression with Acorn so regex literals, strings, templates,
+ * and comments cannot hide the closing brace. Returns null when the tokenizer
+ * cannot finish, so the fallback scanner can run.
+ */
+function scanTemplateExpressionWithAcorn(
+  input: string,
+  openIndex: number,
+): { code: string; end: number } | null {
+  const exprStart = openIndex + 1;
+  const source = input.slice(exprStart);
+  let braceDepth = 1;
+  let interpDepth = 0;
+
+  try {
+    const tokenizer = acorn.tokenizer(source, ACORN_TOKENIZE) as AcornTokenizer;
+
+    while (true) {
+      const token = tokenizer.getToken();
+      if (token.type.label === 'eof') break;
+      if (token.type.label === '{') braceDepth++;
+      else if (token.type.label === '${') interpDepth++;
+      else if (token.type.label === '}') {
+        if (braceDepth > 1) braceDepth--;
+        else if (interpDepth > 0) interpDepth--;
+        else {
+          braceDepth--;
+          if (braceDepth === 0) {
+            return {
+              code: source.slice(0, token.start).trim(),
+              end: exprStart + token.end,
+            };
+          }
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
+}
+
+/**
+ * Hand-rolled scan used when Acorn cannot finish: unparsable snippets, and
+ * `//` comments that would otherwise consume the template `}`.
+ * Returns the index after the closer, or null when none is found.
+ */
+function scanTemplateFallback(input: string, start: number, depth = 1): number | null {
+  let i = start;
+  /** After a value, `/` is division. Comments do not change this. */
+  let afterValue = false;
+  let afterDot = false;
+  while (i < input.length && depth > 0) {
+    const c = input[i]!;
+    if (c === "'" || c === '"') {
+      i = skipQuoted(input, i);
+      afterValue = true;
+      afterDot = false;
+      continue;
+    }
+    if (c === '`') {
+      i = skipTemplate(input, i);
+      afterValue = true;
+      afterDot = false;
+      continue;
+    }
+    if (c === '/' && input[i + 1] === '/') {
+      i = skipLineComment(input, i);
+      continue;
+    }
+    if (c === '/' && input[i + 1] === '*') {
+      i = skipBlockComment(input, i);
+      continue;
+    }
+    if (c === '/' && !afterValue) {
+      i = skipRegex(input, i);
+      afterValue = true;
+      afterDot = false;
+      continue;
+    }
+    if (c === '{') {
+      depth++;
+      afterValue = false;
+      afterDot = false;
+    } else if (c === '}') {
+      depth--;
+      if (depth === 0) return i + 1;
+      afterValue = true;
+      afterDot = false;
+    } else if (/[A-Za-z_$]/.test(c)) {
+      let j = i + 1;
+      while (j < input.length && /[A-Za-z0-9_$]/.test(input[j]!)) j++;
+      const word = input.slice(i, j);
+      afterValue = afterDot || !REGEX_PREFIX_KEYWORDS.has(word);
+      afterDot = false;
+      i = j;
+      continue;
+    } else if (/[0-9]/.test(c)) {
+      let j = i + 1;
+      while (j < input.length && /[A-Za-z0-9_.]/.test(input[j]!)) j++;
+      afterValue = true;
+      afterDot = false;
+      i = j;
+      continue;
+    } else if (c === ')' || c === ']') {
+      afterValue = true;
+      afterDot = false;
+    } else if ((c === '+' || c === '-') && input[i + 1] === c) {
+      afterValue = true;
+      afterDot = false;
+      i += 2;
+      continue;
+    } else if (c === '.') {
+      afterDot = true;
+      afterValue = false;
+    } else if (!/\s/.test(c)) {
+      afterValue = false;
+      afterDot = false;
+    }
+    i++;
+  }
+  return null;
+}
+
+function scanTemplateExpressionFallback(input: string, openIndex: number): { code: string; end: number } {
+  const end = scanTemplateFallback(input, openIndex + 1);
+  if (end === null) {
+    return { code: input.slice(openIndex + 1).trim(), end: input.length };
+  }
+  return { code: input.slice(openIndex + 1, end - 1).trim(), end };
+}
+
+/**
+ * Read a `{…}` template expression. Braces inside strings, template literals,
+ * regex literals, and comments do not close the expression, so `{label + "}"}`
+ * and `{/"/.test(s)}` stay one node. `openIndex` points at the opening `{`.
+ * `end` is the index after the closing `}`.
+ */
+function scanTemplateExpression(input: string, openIndex: number): { code: string; end: number } {
+  return scanTemplateExpressionWithAcorn(input, openIndex)
+    ?? scanTemplateExpressionFallback(input, openIndex);
+}
+
+function skipTemplate(input: string, start: number): number {
+  let i = start + 1;
+  while (i < input.length) {
+    if (input[i] === '\\') {
+      i += 2;
+      continue;
+    }
+    if (input[i] === '`') return i + 1;
+    if (input[i] === '$' && input[i + 1] === '{') {
+      i = scanTemplateExpression(input, i + 1).end;
+      continue;
+    }
+    i++;
+  }
+  return input.length;
+}
 
 function isInlineNode(node: ParsedNode | undefined): boolean {
   if (!node) return false;
@@ -378,31 +624,11 @@ export class HTMLParser {
       return { type: 'text', content: '' };
     }
 
-    this.consume(1); // consume '{'
-
-    let depth = 1;
-    let code = '';
-
-    while (this.pos < this.input.length && depth > 0) {
-      const char = this.input[this.pos];
-
-      if (char === '{') {
-        depth++;
-      } else if (char === '}') {
-        depth--;
-        if (depth === 0) {
-          this.pos++;
-          break;
-        }
-      }
-
-      code += char;
-      this.pos++;
-    }
-
+    const scanned = scanTemplateExpression(this.input, this.pos);
+    this.pos = scanned.end;
     return {
       type: 'expression',
-      content: code.trim(),
+      content: scanned.code,
     };
   }
 
@@ -411,25 +637,9 @@ export class HTMLParser {
       return { type: 'expression', code: '', dependencies: new Set() };
     }
 
-    const startPos = this.pos;
-    this.consume(1);
-
-    let depth = 1;
-    let code = '';
-
-    while (this.pos < this.input.length && depth > 0) {
-      const char = this.input[this.pos];
-      if (char === '{') depth++;
-      else if (char === '}') {
-        depth--;
-        if (depth === 0) {
-          this.pos++;
-          break;
-        }
-      }
-      code += char;
-      this.pos++;
-    }
+    const scanned = scanTemplateExpression(this.input, this.pos);
+    this.pos = scanned.end;
+    const code = scanned.code;
 
     // Extract dependencies (simple regex)
     const dependencies = new Set<string>();
@@ -440,7 +650,7 @@ export class HTMLParser {
 
     return {
       type: 'expression',
-      code: code.trim(),
+      code,
       dependencies,
     };
   }
