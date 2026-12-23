@@ -199,21 +199,56 @@ function isSetupScript(openTag: string): boolean {
 
 /** End of a raw-text element (`<script>` / `<style>`), case-insensitive. */
 function findRawClose(source: string, from: number, tag: string): { innerEnd: number; after: number } {
-  const lower = source.toLowerCase();
-  const needle = `</${tag.toLowerCase()}`;
-  let i = from;
-  while (i < source.length) {
-    const idx = lower.indexOf(needle, i);
-    if (idx === -1) return { innerEnd: source.length, after: source.length };
-    const afterName = idx + needle.length;
-    const next = source[afterName];
-    if (next === undefined || next === '>' || next === '/' || /\s/.test(next)) {
-      const gt = source.indexOf('>', afterName);
-      return { innerEnd: idx, after: gt === -1 ? source.length : gt + 1 };
-    }
-    i = idx + 2;
+  // Search the original string. `toLowerCase()` can change length (`İ` → `i̇`)
+  // and shift the close-tag index.
+  const re = new RegExp(`</${tag}(?=[\\s/>]|$)`, 'gi');
+  re.lastIndex = from;
+  const match = re.exec(source);
+  if (!match) return { innerEnd: source.length, after: source.length };
+  const gt = source.indexOf('>', match.index + match[0].length);
+  return { innerEnd: match.index, after: gt === -1 ? source.length : gt + 1 };
+}
+
+/** Tags whose end tag HTML allows omitting before a following sibling or parent close. */
+const OPTIONAL_END_TAGS = new Set([
+  'li', 'dt', 'dd', 'p', 'option', 'optgroup', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'rt', 'rp',
+]);
+
+/** Block-level tags that imply a preceding `<p>` has ended. */
+const P_CLOSERS = new Set([
+  'address', 'article', 'aside', 'blockquote', 'div', 'dl', 'fieldset', 'footer', 'form',
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hgroup', 'hr', 'main', 'menu', 'nav',
+  'ol', 'p', 'pre', 'section', 'table', 'ul',
+]);
+
+function impliesEnd(open: string, next: string): boolean {
+  if (open === 'li') return next === 'li';
+  if (open === 'dt' || open === 'dd') return next === 'dt' || next === 'dd';
+  if (open === 'option') return next === 'option' || next === 'optgroup';
+  if (open === 'optgroup') return next === 'optgroup';
+  if (open === 'p') return P_CLOSERS.has(next);
+  if (open === 'tr') return next === 'tr';
+  if (open === 'td' || open === 'th') return next === 'td' || next === 'th' || next === 'tr';
+  if (open === 'thead' || open === 'tbody' || open === 'tfoot') {
+    return next === 'thead' || next === 'tbody' || next === 'tfoot';
   }
-  return { innerEnd: source.length, after: source.length };
+  if (open === 'rt' || open === 'rp') return next === 'rt' || next === 'rp';
+  return false;
+}
+
+function autoCloseBeforeOpen(stack: string[], next: string): void {
+  while (stack.length && impliesEnd(stack[stack.length - 1]!, next)) stack.pop();
+}
+
+function closeOpenTag(stack: string[], name: string): void {
+  for (let i = stack.length - 1; i >= 0; i--) {
+    if (stack[i] === name) {
+      stack.length = i;
+      return;
+    }
+    // A parent close also ends descendants whose end tags may be omitted.
+    if (!OPTIONAL_END_TAGS.has(stack[i]!)) break;
+  }
 }
 
 /**
@@ -227,7 +262,7 @@ export function splitSections(source: string): Sections {
   let template = '';
   let foundScript = false;
   let foundStyle = false;
-  let depth = 0;
+  const openTags: string[] = [];
   // Skip header comments before tracking depth: `// Render a <main> element`
   // is not an opening tag.
   let i = skipLeadingHeader(source);
@@ -267,7 +302,7 @@ export function splitSections(source: string): Sections {
       const close = findOpenTagEnd(source, next);
       const after = close ? close.end : source.length;
       template += source.slice(i, after);
-      if (depth > 0) depth--;
+      closeOpenTag(openTags, name.toLowerCase());
       i = after;
       continue;
     }
@@ -302,7 +337,7 @@ export function splitSections(source: string): Sections {
       const close = findRawClose(source, open.end, lower);
       const full = source.slice(i, close.after);
       const inner = source.slice(open.end, close.innerEnd);
-      const root = depth === 0;
+      const root = openTags.length === 0;
       if (root && lower === 'script' && !foundScript && isSetupScript(openTag)) {
         script = inner;
         foundScript = true;
@@ -318,7 +353,10 @@ export function splitSections(source: string): Sections {
 
     template += openTag;
     i = open.end;
-    if (!open.selfClosing && !VOID_ELEMENTS.has(lower)) depth++;
+    if (!open.selfClosing && !VOID_ELEMENTS.has(lower)) {
+      autoCloseBeforeOpen(openTags, lower);
+      openTags.push(lower);
+    }
   }
 
   // Template is everything ELSE, minus a leading file-header comment block

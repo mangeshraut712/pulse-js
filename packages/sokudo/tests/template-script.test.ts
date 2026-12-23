@@ -107,6 +107,38 @@ describe('splitSections: root setup vs template raw text', () => {
     expect(blockSections.template).not.toContain('<style>');
   });
 
+  test('a preceding İ does not shift the setup script close tag', () => {
+    const source = `<p>İ</p>
+<script>
+  const name = 1;
+</script>
+<p>{name}</p>`;
+    const sections = splitSections(source);
+    expect(sections.script).toContain('const name = 1');
+    expect(sections.script).not.toContain('</script>');
+    expect(sections.template).toContain('<p>{name}</p>');
+  });
+
+  test('omitted </li> and </p> end tags do not hide a later root style or script', () => {
+    const list = `<ul>
+  <li>a
+  <li>b
+</ul>
+<style>p { color: red; }</style>`;
+    const para = `<div>
+  <p>hello
+</div>
+<script>
+  const name = 1;
+</script>`;
+    const listSections = splitSections(list);
+    expect(listSections.styles).toContain('color: red');
+    expect(listSections.template).not.toContain('<style>');
+    const paraSections = splitSections(para);
+    expect(paraSections.script).toContain('const name = 1');
+    expect(paraSections.template).not.toContain('<script>');
+  });
+
   test('a <style> string inside the setup script is not treated as component CSS', () => {
     const source = `<script>
   const snippet = '<style>.not-a-style { color: red }</style>';
@@ -165,6 +197,21 @@ describe('compiler: JSON-LD pages still compile and render', () => {
     try {
       expect(fx.app()).toContain('application/ld+json');
       expect(fx.app()).toContain('<p>hello</p>');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test('JSON-LD text with onClick= does not make a static page interactive', async () => {
+    const fx = await buildFixture({
+      'src/pages/index.pulse': `<main>
+  <script type="application/ld+json">{"name":"x","note":" onClick="}</script>
+  <p>hi</p>
+</main>`,
+    });
+    try {
+      expect(fx.app()).toContain('application/ld+json');
+      expect(fx.html()).not.toContain('<script type="module"');
     } finally {
       fx.cleanup();
     }
