@@ -48,9 +48,9 @@ export class TemplateTransformer {
                 }
               }
 
-              const isSetter = node.name.startsWith('set');
-              if (isSetter) isSafeToReplace = false;
-
+              // Setter names (`setCount`) are not in `stateNames`; only signal /
+              // memo accessors are. A prefix check skipped real signals such as
+              // `settings` and `setup`, leaving the accessor function in the binding.
               if (parent && parent.type === 'CallExpression' && parent.callee === node) {
                 isSafeToReplace = false;
               }
