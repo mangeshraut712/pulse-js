@@ -129,6 +129,15 @@ describe('set-prefixed signal names in templates', () => {
     expect(decl.exprs[0]).not.toContain('settings()');
   });
 
+  test('unwraps a signal read in a parameter default even when the body redeclares the name', () => {
+    const result = transformer.transform(
+      parser.parse('<button onClick={(x = settings) => { let settings = 1; return x; }}></button>'),
+      [{ name: 'settings', value: '"dark"' }],
+    );
+    expect(result.exprs[0]).toContain('(x = settings())');
+    expect(result.exprs[0]).toContain('let settings = 1');
+  });
+
   test('keeps a List alias that matches a set-prefixed signal name', () => {
     const result = transformer.transform(
       parser.parse('<List each={items} as="settings"><span>{settings.label}</span></List>'),

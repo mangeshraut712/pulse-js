@@ -110,12 +110,13 @@ export class TemplateTransformer {
               scopeStack[scopeStack.length - 1].add(node.id.name);
             }
             for (const p of node.params || []) addPattern(p);
-            const fnScope = scopeStack[scopeStack.length - 1];
-            hoistBlock(node.body, fnScope);
-            collectVars(node.body, fnScope);
-          } else if (node.type === 'BlockStatement' && !isFn(parent)) {
+            // Parameter defaults run in the parameter scope. Body bindings are
+            // not visible there, so they are hoisted when the body block is entered.
+          } else if (node.type === 'BlockStatement') {
             scopeStack.push(new Set());
-            hoistBlock(node, scopeStack[scopeStack.length - 1]);
+            const blockScope = scopeStack[scopeStack.length - 1];
+            hoistBlock(node, blockScope);
+            if (isFn(parent)) collectVars(node, blockScope);
           } else if (node.type === 'CatchClause') {
             scopeStack.push(new Set());
             addPattern(node.param);
@@ -168,7 +169,7 @@ export class TemplateTransformer {
         leave(node: any, parent: any) {
           if (isFn(node)) {
             scopeStack.pop();
-          } else if (node.type === 'BlockStatement' && !isFn(parent)) {
+          } else if (node.type === 'BlockStatement') {
             scopeStack.pop();
           } else if (node.type === 'CatchClause') {
             scopeStack.pop();
