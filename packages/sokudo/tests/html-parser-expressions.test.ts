@@ -103,6 +103,18 @@ describe('HTMLParser expression scanning', () => {
     expect(postfix.children).toEqual([{ type: 'expression', content: 'a++ / b' }]);
   });
 
+  test('nested closers swallowed by a same-line comment still end the expression', () => {
+    const root = parse(`<p>{foo({ x: 1 // })}</p><span>x</span>`);
+    expect(root.children[0].children).toEqual([{ type: 'expression', content: 'foo({ x: 1 // })' }]);
+    expect(root.children[1].tag).toBe('span');
+  });
+
+  test('a later swallowed closer is visible to the comment lookahead', () => {
+    const root = parse(`<p>{n // }\n + m // }</p><span>x</span>`);
+    expect(root.children[0].children).toEqual([{ type: 'expression', content: 'n // }\n + m //' }]);
+    expect(root.children[1].tag).toBe('span');
+  });
+
   test('a brace inside a multiline line comment does not close the expression', () => {
     const root = parse(`<p>{n // }\n + 1}</p><span>x</span>`);
     expect(root.children[0].children).toEqual([{ type: 'expression', content: 'n // }\n + 1' }]);
