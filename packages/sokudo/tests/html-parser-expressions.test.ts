@@ -35,6 +35,65 @@ describe('HTMLParser expression scanning', () => {
     const p = parse(`<p>{n /* } */ + 1}</p>`).children[0];
     expect(p.children).toEqual([{ type: 'expression', content: 'n /* } */ + 1' }]);
   });
+
+  test('a line comment does not swallow the closing template brace', () => {
+    const root = parse(`<p>{n // }</p><span>x</span>`);
+    expect(root.children[0].children).toEqual([{ type: 'expression', content: 'n //' }]);
+    expect(root.children[1].tag).toBe('span');
+  });
+
+  test('a line comment inside a template interpolation does not swallow markup', () => {
+    const root = parse('<p>{`x ${n // }`}</p><span>x</span>');
+    expect(root.children[0].children).toEqual([{ type: 'expression', content: '`x ${n // }`' }]);
+    expect(root.children[1].tag).toBe('span');
+  });
+
+  test('line comments end at carriage return, U+2028, and U+2029', () => {
+    for (const sep of ['\r', '\u2028', '\u2029']) {
+      const root = parse(`<p>{n // comment${sep} + 1}</p><b>after</b>`);
+      expect(root.children[0].children).toEqual([
+        { type: 'expression', content: `n // comment${sep} + 1` },
+      ]);
+      expect(root.children[1].tag).toBe('b');
+    }
+  });
+
+  test('regex literals may contain quotes without consuming later markup', () => {
+    const root = parse(`<p>{/"/.test(s)}</p><span>after</span>`);
+    expect(root.children[0].children).toEqual([{ type: 'expression', content: '/"/.test(s)' }]);
+    expect(root.children[1].tag).toBe('span');
+  });
+
+  test('regex literals may contain single quotes, backticks, slashes, and braces', () => {
+    const single = parse(`<p>{/'/.test(label)}</p><b>after</b>`);
+    expect(single.children[0].children).toEqual([{ type: 'expression', content: "/'/.test(label)" }]);
+    expect(single.children[1].tag).toBe('b');
+
+    const tick = parse('<p>{/`/.test(label)}</p><b>after</b>');
+    expect(tick.children[0].children).toEqual([{ type: 'expression', content: '/`/.test(label)' }]);
+    expect(tick.children[1].tag).toBe('b');
+
+    const slashes = parse(`<p>{/\\/\\//.test(s)}</p><span>after</span>`);
+    expect(slashes.children[0].children).toEqual([{ type: 'expression', content: '/\\/\\//.test(s)' }]);
+    expect(slashes.children[1].tag).toBe('span');
+
+    const brace = parse(`<p>{/}/.test(s)}</p><span>after</span>`);
+    expect(brace.children[0].children).toEqual([{ type: 'expression', content: '/}/.test(s)' }]);
+    expect(brace.children[1].tag).toBe('span');
+
+    const replace = parse(`<p>{text.replace(/"/g, "")}</p>`);
+    expect(replace.children[0].children).toEqual([
+      { type: 'expression', content: 'text.replace(/"/g, "")' },
+    ]);
+  });
+
+  test('division is not treated as a regex literal', () => {
+    const p = parse(`<p>{a / b}</p>`).children[0];
+    expect(p.children).toEqual([{ type: 'expression', content: 'a / b' }]);
+
+    const postfix = parse(`<p>{a++ / b}</p>`).children[0];
+    expect(postfix.children).toEqual([{ type: 'expression', content: 'a++ / b' }]);
+  });
 });
 
 describe('HTMLParser expression compile regressions', () => {
@@ -51,6 +110,23 @@ describe('HTMLParser expression compile regressions', () => {
 `);
     expect(code).toContain('String(label + "}")');
     expect(code).not.toContain('String(label + ");');
+    expect(() => new Bun.Transpiler({ loader: 'js' }).transformSync(code)).not.toThrow();
+  });
+
+  test('a regex containing a quote compiles and keeps later markup', async () => {
+    const compiler = new ComponentCompiler(
+      createDefaultConfig({}),
+      new ScriptParser(),
+      new TemplateTransformer(),
+    );
+    const code = await compiler.compile('regex.pulse', `<script>
+  const label = 'x';
+</script>
+<p class="out">{/'/.test(label)}</p>
+<b>after</b>
+`);
+    expect(code).toContain("/'/.test(label)");
+    expect(code).toContain('after');
     expect(() => new Bun.Transpiler({ loader: 'js' }).transformSync(code)).not.toThrow();
   });
 });
