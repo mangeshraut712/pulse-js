@@ -94,6 +94,20 @@ describe('HTMLParser expression scanning', () => {
     const postfix = parse(`<p>{a++ / b}</p>`).children[0];
     expect(postfix.children).toEqual([{ type: 'expression', content: 'a++ / b' }]);
   });
+
+  test('a brace inside a multiline line comment does not close the expression', () => {
+    const root = parse(`<p>{n // }\n + 1}</p><span>x</span>`);
+    expect(root.children[0].children).toEqual([{ type: 'expression', content: 'n // }\n + 1' }]);
+    expect(root.children[1].tag).toBe('span');
+  });
+
+  test('a regex after a comment still keeps quotes inside the regex', () => {
+    const root = parse(`<p>{/*c*/ /"/.test(s) // }</p><span>x</span>`);
+    expect(root.children[0].children).toEqual([
+      { type: 'expression', content: '/*c*/ /"/.test(s) //' },
+    ]);
+    expect(root.children[1].tag).toBe('span');
+  });
 });
 
 describe('HTMLParser expression compile regressions', () => {

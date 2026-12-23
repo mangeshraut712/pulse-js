@@ -71,41 +71,24 @@ function isLineTerminator(ch: string | undefined): boolean {
 }
 
 /**
- * Skip a `//` comment. A template `}` still ends the expression, so the comment
- * stops at that brace instead of swallowing the rest of the line and later markup.
- * JavaScript line comments also end at `\r`, U+2028, and U+2029.
+ * Skip a `//` comment. JavaScript line comments end at `\n`, `\r`, U+2028, or
+ * U+2029. If the comment runs to the template `}` with no line terminator, that
+ * brace still closes the expression.
  */
 function skipLineComment(input: string, start: number): number {
   let i = start + 2;
+  let brace = -1;
   while (i < input.length && !isLineTerminator(input[i])) {
-    if (input[i] === '}') return i;
+    if (brace === -1 && input[i] === '}') brace = i;
     i++;
   }
-  return i;
+  if (i < input.length && isLineTerminator(input[i])) return i;
+  return brace === -1 ? i : brace;
 }
 
 const REGEX_PREFIX_KEYWORDS = new Set([
   'return', 'throw', 'case', 'typeof', 'void', 'delete', 'new', 'in', 'instanceof', 'yield', 'await',
 ]);
-
-/** True when `/` begins a regex literal rather than division. */
-function canStartRegex(input: string, slashIndex: number, exprStart: number): boolean {
-  let i = slashIndex - 1;
-  while (i >= exprStart && /\s/.test(input[i]!)) i--;
-  if (i < exprStart) return true;
-  const prev = input[i]!;
-  if (prev === '+' || prev === '-') {
-    // `a++ / b` and `a-- / b` are division; unary `+ /re/` is a regex.
-    return i === exprStart || input[i - 1] !== prev;
-  }
-  if ('(,=:[!&|?{};~*%^<>'.includes(prev)) return true;
-  if (/[A-Za-z0-9_$]/.test(prev)) {
-    let j = i;
-    while (j >= exprStart && /[A-Za-z0-9_$]/.test(input[j]!)) j--;
-    return REGEX_PREFIX_KEYWORDS.has(input.slice(j + 1, i + 1));
-  }
-  return false;
-}
 
 function skipRegex(input: string, start: number): number {
   let i = start + 1;
@@ -137,8 +120,8 @@ function skipBlockComment(input: string, start: number): number {
 
 /**
  * Tokenize a `{…}` expression with Acorn so regex literals, strings, templates,
- * and comments cannot hide the closing brace. Returns null when a line comment
- * swallows `}` or the tokenizer cannot finish, so the fallback scanner can run.
+ * and comments cannot hide the closing brace. Returns null when the tokenizer
+ * cannot finish, so the fallback scanner can run.
  */
 function scanTemplateExpressionWithAcorn(
   input: string,
@@ -148,15 +131,9 @@ function scanTemplateExpressionWithAcorn(
   const source = input.slice(exprStart);
   let braceDepth = 1;
   let interpDepth = 0;
-  let lineCommentSwallowedBrace = false;
 
   try {
-    const tokenizer = acorn.tokenizer(source, {
-      ...ACORN_TOKENIZE,
-      onComment(isBlock, text) {
-        if (!isBlock && text.includes('}')) lineCommentSwallowedBrace = true;
-      },
-    }) as AcornTokenizer;
+    const tokenizer = acorn.tokenizer(source, ACORN_TOKENIZE) as AcornTokenizer;
 
     while (true) {
       const token = tokenizer.getToken();
@@ -169,7 +146,6 @@ function scanTemplateExpressionWithAcorn(
         else {
           braceDepth--;
           if (braceDepth === 0) {
-            if (lineCommentSwallowedBrace) return null;
             return {
               code: source.slice(0, token.start).trim(),
               end: exprStart + token.end,
@@ -192,14 +168,21 @@ function scanTemplateExpressionWithAcorn(
 function scanTemplateExpressionFallback(input: string, openIndex: number): { code: string; end: number } {
   let i = openIndex + 1;
   let depth = 1;
+  /** After a value, `/` is division. Comments do not change this. */
+  let afterValue = false;
+  let afterDot = false;
   while (i < input.length && depth > 0) {
-    const c = input[i];
+    const c = input[i]!;
     if (c === "'" || c === '"') {
       i = skipQuoted(input, i);
+      afterValue = true;
+      afterDot = false;
       continue;
     }
     if (c === '`') {
       i = skipTemplate(input, i);
+      afterValue = true;
+      afterDot = false;
       continue;
     }
     if (c === '/' && input[i + 1] === '/') {
@@ -210,16 +193,52 @@ function scanTemplateExpressionFallback(input: string, openIndex: number): { cod
       i = skipBlockComment(input, i);
       continue;
     }
-    if (c === '/' && canStartRegex(input, i, openIndex + 1)) {
+    if (c === '/' && !afterValue) {
       i = skipRegex(input, i);
+      afterValue = true;
+      afterDot = false;
       continue;
     }
-    if (c === '{') depth++;
-    else if (c === '}') {
+    if (c === '{') {
+      depth++;
+      afterValue = false;
+      afterDot = false;
+    } else if (c === '}') {
       depth--;
       if (depth === 0) {
         return { code: input.slice(openIndex + 1, i).trim(), end: i + 1 };
       }
+      afterValue = true;
+      afterDot = false;
+    } else if (/[A-Za-z_$]/.test(c)) {
+      let j = i + 1;
+      while (j < input.length && /[A-Za-z0-9_$]/.test(input[j]!)) j++;
+      const word = input.slice(i, j);
+      afterValue = afterDot || !REGEX_PREFIX_KEYWORDS.has(word);
+      afterDot = false;
+      i = j;
+      continue;
+    } else if (/[0-9]/.test(c)) {
+      let j = i + 1;
+      while (j < input.length && /[A-Za-z0-9_.]/.test(input[j]!)) j++;
+      afterValue = true;
+      afterDot = false;
+      i = j;
+      continue;
+    } else if (c === ')' || c === ']') {
+      afterValue = true;
+      afterDot = false;
+    } else if ((c === '+' || c === '-') && input[i + 1] === c) {
+      afterValue = true;
+      afterDot = false;
+      i += 2;
+      continue;
+    } else if (c === '.') {
+      afterDot = true;
+      afterValue = false;
+    } else if (!/\s/.test(c)) {
+      afterValue = false;
+      afterDot = false;
     }
     i++;
   }
