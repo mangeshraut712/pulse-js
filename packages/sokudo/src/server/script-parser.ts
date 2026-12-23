@@ -6,6 +6,8 @@
 import * as acorn from 'acorn';
 
 interface ParsedState {
+  /** Source offset of this binding; the compiler emits statements in this order. */
+  start: number;
   name: string;
   setterName?: string | null; // User-defined setter name from destructuring, e.g., "setName"
   value: string;
@@ -13,12 +15,14 @@ interface ParsedState {
 }
 
 interface ParsedFunction {
+  start: number;
   name: string;
   code: string;
   params: string[];
 }
 
 interface ParsedDeclaration {
+  start: number;
   name: string;
   code: string;
   value: any;
@@ -466,7 +470,7 @@ export class ScriptParser {
       }
 
       if (stmt.type === 'FunctionDeclaration' && stmt.id?.name) {
-        result.functions.push({ name: stmt.id.name, code: slice(stmt), params: [] });
+        result.functions.push({ start: stmt.start, name: stmt.id.name, code: slice(stmt), params: [] });
         continue;
       }
 
@@ -482,6 +486,7 @@ export class ScriptParser {
           if (names.length > 0) {
             const inner = init.arguments[0] ? slice(init.arguments[0]) : 'undefined';
             result.stateVars.push({
+              start: decl.start,
               name: names[0],
               setterName: names.length > 1 ? names[1] : null,
               value: inner,
@@ -500,6 +505,7 @@ export class ScriptParser {
               const name = propertyName(prop);
               if (!name) continue;
               result.stateVars.push({
+                start: prop.start,
                 name,
                 value: slice(prop.value).trim(),
                 initialValue: null,
@@ -511,6 +517,7 @@ export class ScriptParser {
 
         if (decl.id?.type === 'Identifier' && isFunctionInit(init)) {
           result.functions.push({
+            start: decl.start,
             name: decl.id.name,
             code: `${kind} ${decl.id.name} = ${value}`,
             params: [],
@@ -520,6 +527,7 @@ export class ScriptParser {
 
         if (decl.id?.type === 'Identifier' && isComputedInit(init)) {
           result.computedVars.push({
+            start: decl.start,
             name: decl.id.name,
             code: `${kind} ${decl.id.name} = ${value};`,
             value,
@@ -529,6 +537,7 @@ export class ScriptParser {
 
         if (decl.id?.type === 'Identifier') {
           result.declarations.push({
+            start: decl.start,
             name: decl.id.name,
             code: `${kind} ${decl.id.name} = ${value};`,
             value,
@@ -539,6 +548,7 @@ export class ScriptParser {
         // Other destructuring: keep the source so the compiler still emits it.
         const names = patternNames(decl.id);
         result.declarations.push({
+          start: decl.start,
           name: names.join(', '),
           code: `${kind} ${slice(decl.id)} = ${value};`,
           value,
@@ -557,6 +567,7 @@ export class ScriptParser {
       if (seen.has(name)) return;
       seen.add(name);
       result.stateVars.push({
+        start: node.start,
         name,
         value: slice(node.right),
         initialValue: null,
@@ -647,9 +658,10 @@ export class ScriptParser {
           const stateContent = cleanedScript.slice(stateStartIndex, endIndex + 1);
           result.rawStateObject = stateContent;
 
-          // Parse individual state properties
+          // Parse individual state properties. Offsets are relative to the script
+          // so the compiler can emit them among surrounding declarations.
           const propsContent = stateContent.slice(1, -1); // Remove { }
-          this.parseStateProperties(propsContent, result.stateVars);
+          this.parseStateProperties(propsContent, result.stateVars, stateStartIndex + 1);
         }
       }
     }
@@ -670,6 +682,7 @@ export class ScriptParser {
       const existing = result.stateVars.find(v => v.name === propName);
       if (!existing) {
         result.stateVars.push({
+          start: matchIndex,
           name: propName,
           value: extracted.value,
           initialValue: null
@@ -710,7 +723,7 @@ export class ScriptParser {
             const bodyEnd = this.findMatchingBracket(cleanedScript, bodyStart);
             if (bodyEnd !== -1) {
               const code = cleanedScript.slice(start, bodyEnd + 1);
-              result.functions.push({ name, code, params: [] });
+              result.functions.push({ start, name, code, params: [] });
               consumedRanges.push([start, bodyEnd]);
               i = bodyEnd + 1;
               continue;
@@ -755,6 +768,7 @@ export class ScriptParser {
           // If we keep as const, we must push to result.functions
           // code: "const foo = () => ..."
           result.functions.push({
+            start,
             name,
             code: `${type} ${name} = ${value}`, // Full declaration
             params: []
@@ -762,6 +776,7 @@ export class ScriptParser {
         } else if (value.startsWith('createMemo(') || value.startsWith('createDerived(') || value.startsWith('createEffect(')) {
           // Derived state / Memo
           result.computedVars.push({
+            start,
             name,
             code: `${type} ${name} = ${value};`,
             value
@@ -773,6 +788,7 @@ export class ScriptParser {
         } else {
           // Standard declaration
           result.declarations.push({
+            start,
             name,
             code: `${type} ${name} = ${value};`,
             value
@@ -814,6 +830,7 @@ export class ScriptParser {
             }
 
             result.stateVars.push({
+              start,
               name: name,
               setterName: setterName,
               value: innerValue,
@@ -823,6 +840,7 @@ export class ScriptParser {
         } else {
           // Treat as standard declaration (destructuring)
           result.declarations.push({
+            start,
             name: namesContent,
             code: `${type} [${namesContent}] = ${value};`,
             value
@@ -854,7 +872,7 @@ export class ScriptParser {
   /**
    * Parse state properties from the inner content of a state object
    */
-  private parseStateProperties(content: string, stateVars: ParsedState[]): void {
+  private parseStateProperties(content: string, stateVars: ParsedState[], baseOffset = 0): void {
     let i = 0;
 
     while (i < content.length) {
@@ -869,12 +887,14 @@ export class ScriptParser {
       }
 
       const propName = nameMatch[1];
+      const propStart = i;
       i += nameMatch[0].length;
 
       // Extract value
       const extracted = this.extractExpression(content, i);
 
       stateVars.push({
+        start: baseOffset + propStart,
         name: propName,
         value: extracted.value.trim(),
         initialValue: null // Could parse if needed
