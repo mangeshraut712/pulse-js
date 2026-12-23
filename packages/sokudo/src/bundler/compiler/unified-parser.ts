@@ -266,6 +266,9 @@ export function splitSections(source: string): Sections {
   // Skip header comments before tracking depth: `// Render a <main> element`
   // is not an opening tag.
   let i = skipLeadingHeader(source);
+  // Bare leading JS (Counter.pulse style) is not markup. A `{` in a string,
+  // comment, or regex there must not be scanned as a template expression.
+  let seenMarkup = false;
 
   while (i < source.length) {
     if (source.startsWith('<!--', i)) {
@@ -278,7 +281,7 @@ export function splitSections(source: string): Sections {
 
     // `{…}` is an expression, not markup. A string such as `"<span>"` must not
     // change element depth, or a later root <script>/<style> stays in the template.
-    if (source[i] === '{') {
+    if (seenMarkup && source[i] === '{') {
       const scanned = scanTemplateExpression(source, i);
       template += source.slice(i, scanned.end);
       i = scanned.end;
@@ -303,6 +306,7 @@ export function splitSections(source: string): Sections {
       const after = close ? close.end : source.length;
       template += source.slice(i, after);
       closeOpenTag(openTags, name.toLowerCase());
+      seenMarkup = true;
       i = after;
       continue;
     }
@@ -332,6 +336,7 @@ export function splitSections(source: string): Sections {
 
     const lower = name.toLowerCase();
     const openTag = source.slice(i, open.end);
+    seenMarkup = true;
 
     if (lower === 'script' || lower === 'style') {
       const close = findRawClose(source, open.end, lower);
@@ -353,6 +358,7 @@ export function splitSections(source: string): Sections {
 
     template += openTag;
     i = open.end;
+    seenMarkup = true;
     if (!open.selfClosing && !VOID_ELEMENTS.has(lower)) {
       autoCloseBeforeOpen(openTags, lower);
       openTags.push(lower);

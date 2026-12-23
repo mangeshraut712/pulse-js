@@ -139,6 +139,18 @@ describe('splitSections: root setup vs template raw text', () => {
     expect(paraSections.template).not.toContain('<script>');
   });
 
+  test('a brace inside bare leading script does not hide a later setup block', () => {
+    const source = `const s = "{";
+<script>
+  const name = 1;
+</script>
+<p>{name}</p>`;
+    const sections = splitSections(source);
+    expect(sections.script).toContain('const name = 1');
+    expect(sections.template).toContain('<p>{name}</p>');
+    expect(sections.template).not.toContain('<script>');
+  });
+
   test('a <style> string inside the setup script is not treated as component CSS', () => {
     const source = `<script>
   const snippet = '<style>.not-a-style { color: red }</style>';
@@ -197,6 +209,19 @@ describe('compiler: JSON-LD pages still compile and render', () => {
     try {
       expect(fx.app()).toContain('application/ld+json');
       expect(fx.app()).toContain('<p>hello</p>');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test('a {"<script>"} expression does not hide a later click handler from the analyzer', async () => {
+    const fx = await buildFixture({
+      'src/pages/index.pulse': `<p>{"<script>"}</p>
+<button onClick={() => go()}>Go</button>
+<script type="application/ld+json">{"name":"x"}</script>`,
+    });
+    try {
+      expect(fx.html()).toContain('<script type="module"');
     } finally {
       fx.cleanup();
     }

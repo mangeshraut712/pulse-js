@@ -16,6 +16,7 @@ import type {
 
 import { PropsAnalyzer } from './compiler/props-analyzer';
 import { splitSections } from './compiler/unified-parser';
+import { scanTemplateExpression } from './compiler/html-parser';
 
 /** Reactive / client-only APIs: calling any of them means the component must hydrate. */
 const REACTIVE_CALLS = new Set([
@@ -58,9 +59,33 @@ export function usesReactiveScript(code: string): boolean {
 
 /** Drop raw-text bodies (`is:raw`, `<script>`, `<style>`) before scanning markup. */
 function stripRawContent(template: string): string {
-  return template
-    .replace(/<([A-Za-z][\w-]*)([^>]*\sis:raw\b[^>]*)>[\s\S]*?<\/\1>/g, '<$1$2></$1>')
-    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, '<$1></$1>');
+  const withoutRaw = template.replace(/<([A-Za-z][\w-]*)([^>]*\sis:raw\b[^>]*)>[\s\S]*?<\/\1>/g, '<$1$2></$1>');
+  let out = '';
+  let i = 0;
+  while (i < withoutRaw.length) {
+    if (withoutRaw[i] === '{') {
+      const scanned = scanTemplateExpression(withoutRaw, i);
+      out += withoutRaw.slice(i, scanned.end);
+      i = scanned.end;
+      continue;
+    }
+    const rest = withoutRaw.slice(i);
+    const open = rest.match(/^<(script|style)\b[^>]*>/i);
+    if (open) {
+      const tag = open[1]!.toLowerCase();
+      const close = new RegExp(`</${tag}(?=[\\s/>]|$)`, 'i');
+      const from = i + open[0].length;
+      const m = close.exec(withoutRaw.slice(from));
+      const end = m ? from + m.index + m[0].length : withoutRaw.length;
+      const gt = m ? withoutRaw.indexOf('>', from + m.index) : -1;
+      out += `<${tag}></${tag}>`;
+      i = gt === -1 ? end : gt + 1;
+      continue;
+    }
+    out += withoutRaw[i];
+    i++;
+  }
+  return out;
 }
 
 export class DependencyAnalyzer {
