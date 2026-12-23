@@ -61,7 +61,7 @@ describe('ScriptParser AST extraction', () => {
       function dec() { setCount(c => c - 1); }
       const label = 'n';
     `);
-    expect(r.stateVars).toEqual([
+    expect(r.stateVars.map((s) => ({ name: s.name, setterName: s.setterName, value: s.value, initialValue: s.initialValue }))).toEqual([
       { name: 'count', setterName: 'setCount', value: '0', initialValue: null },
     ]);
     expect(r.computedVars.map((v) => v.name)).toEqual(['doubled']);
